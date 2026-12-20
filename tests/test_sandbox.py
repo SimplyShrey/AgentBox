@@ -10,10 +10,22 @@ import threading
 import time
 import unittest
 
+import subprocess
+
 import _setup  # noqa: F401
-from agentbox.sandbox.docker import DockerSandbox, image_available
+from agentbox.sandbox import SandboxError
+from agentbox.sandbox.docker import IMAGE, DockerSandbox, container_exists, image_available, sweep_expired
 
 DOCKER = image_available()
+
+
+def wait_until(cond, timeout):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.5)
+    return cond()
 
 
 class RunArgs(unittest.TestCase):
@@ -29,6 +41,71 @@ class RunArgs(unittest.TestCase):
             self.assertIn(flag, joined)
         # the workspace is the only bind mount
         self.assertEqual(joined.count("type=bind"), 1)
+
+    def test_self_destruct_flags(self):
+        sbx = DockerSandbox("t", "/tmp/ws", lifetime_seconds=42.3)
+        args = sbx.run_args()
+        self.assertIn("--rm", args)
+        self.assertEqual(args[-2:], ["sleep", "43"])  # never `sleep infinity`
+        self.assertIn(f"agentbox.expires={sbx.expires_at:.0f}", args)
+        self.assertAlmostEqual(sbx.expires_at, time.time() + 43, delta=2)
+
+
+@unittest.skipUnless(DOCKER, "docker or agentbox-sandbox image not available")
+class Cleanup(unittest.TestCase):
+    def setUp(self):
+        self.ws = tempfile.mkdtemp(prefix="agentbox-cleanup-")
+        self.extra = []
+
+    def tearDown(self):
+        for name in self.extra:
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+
+    def sandbox(self, lifetime=60):
+        return DockerSandbox(f"cleanup-{os.getpid()}-{time.monotonic_ns()}", self.ws, lifetime_seconds=lifetime)
+
+    def test_stop_removes_and_confirms(self):
+        sbx = self.sandbox()
+        sbx.start()
+        self.assertTrue(container_exists(sbx.name))
+        self.assertTrue(sbx.stop())
+        self.assertFalse(container_exists(sbx.name))
+        self.assertTrue(sbx.stop())  # stopping twice is fine
+
+    def test_container_removes_itself_if_nobody_stops_it(self):
+        # what happens when the controller is SIGKILLed: stop() never runs
+        sbx = self.sandbox(lifetime=3)
+        self.extra.append(sbx.name)
+        sbx.start()
+        self.assertTrue(container_exists(sbx.name))
+        self.assertTrue(wait_until(lambda: not container_exists(sbx.name), timeout=20),
+                        "container still exists after its lifetime")
+
+    def test_stop_after_failed_start_still_cleans_up(self):
+        sbx = self.sandbox()
+        # something already holds our container name, so start() fails
+        subprocess.run(["docker", "run", "-d", "--name", sbx.name, IMAGE, "sleep", "60"],
+                       capture_output=True, check=True)
+        self.extra.append(sbx.name)
+        with self.assertRaises(SandboxError):
+            sbx.start()
+        self.assertTrue(sbx.stop())
+        self.assertFalse(container_exists(sbx.name))
+
+    def test_sweep_removes_only_expired_containers(self):
+        tag = f"sweep-{os.getpid()}-{time.monotonic_ns()}"
+        names = {"old": f"{tag}-old", "live": f"{tag}-live", "unlabelled": f"{tag}-other"}
+        labels = {"old": time.time() - 10, "live": time.time() + 600}
+        for key, name in names.items():
+            extra = (["--label", f"agentbox.run={tag}", "--label", f"agentbox.expires={labels[key]:.0f}"]
+                     if key in labels else ["--label", f"agentbox.run={tag}"])
+            subprocess.run(["docker", "run", "-d", "--name", name, *extra, IMAGE, "sleep", "60"],
+                           capture_output=True, check=True)
+            self.extra.append(name)
+        sweep_expired()
+        self.assertFalse(container_exists(names["old"]))
+        self.assertTrue(container_exists(names["live"]))        # another run may own it
+        self.assertTrue(container_exists(names["unlabelled"]))  # not ours to judge
 
 
 @unittest.skipUnless(DOCKER, "docker or agentbox-sandbox image not available")

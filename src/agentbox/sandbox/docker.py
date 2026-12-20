@@ -7,10 +7,21 @@ Even an allowed `python3` can only see:
   * a read-only root filesystem and a small /tmp,
   * no network at all (--network none: only a private loopback, so the host's
     127.0.0.1:9999 and the docker bridge gateway are both unreachable).
+
+Cleanup does not depend on AgentBox staying alive. Three layers:
+  1. stop() removes the container (by name, even if start() failed half way)
+     and checks that it is really gone.
+  2. The container destroys itself: its main process is `sleep <lifetime>`
+     (the run's time left + a margin) and it runs with --rm, so when the
+     sleep ends Docker removes it. This covers SIGKILL of the controller.
+  3. Each new run removes containers whose agentbox.expires label is past
+     (left by a crashed run, or a Docker that failed to honour --rm).
 """
 import json
+import math
 import os
 import subprocess
+import time
 
 from .base import Sandbox, SandboxError, SandboxTimeout
 
@@ -37,22 +48,61 @@ def image_available(image=IMAGE) -> bool:
         return False
 
 
+def container_exists(name: str) -> bool:
+    try:
+        return _docker(["container", "inspect", name], timeout=30).returncode == 0
+    except (SandboxError, subprocess.TimeoutExpired):
+        return True  # cannot tell: assume it is still there
+
+
+def sweep_expired(now: float | None = None) -> list[str]:
+    """Remove AgentBox containers whose lifetime is over. Never touches a
+    container that is still within its lifetime (another run may own it)."""
+    now = time.time() if now is None else now
+    try:
+        p = _docker(["ps", "-a", "--filter", "label=agentbox.run",
+                     "--format", '{{.ID}} {{.Label "agentbox.expires"}}'], timeout=30)
+    except (SandboxError, subprocess.TimeoutExpired):
+        return []
+    expired = []
+    for line in p.stdout.decode(errors="replace").splitlines():
+        cid, _, expires = line.partition(" ")
+        try:
+            if float(expires) < now:
+                expired.append(cid)
+        except ValueError:
+            continue  # no or bad label: not ours to judge
+    if expired:
+        try:
+            _docker(["rm", "-f", *expired], timeout=60)
+        except (SandboxError, subprocess.TimeoutExpired):
+            pass
+    return expired
+
+
 class DockerSandbox(Sandbox):
     def __init__(self, run_id: str, workspace: str, image: str = IMAGE,
-                 memory: str = "512m", pids: int = 128, cpus: str = "1"):
+                 memory: str = "512m", pids: int = 128, cpus: str = "1",
+                 lifetime_seconds: float = 330):
         self.name = f"agentbox-{run_id}"
         self.run_id = run_id
         self.workspace = os.path.abspath(workspace)
         self.image = image
         self.memory, self.pids, self.cpus = memory, pids, cpus
+        # How long the container may live at most, then it removes itself.
+        self.lifetime = max(1, math.ceil(lifetime_seconds))
+        self.expires_at = time.time() + self.lifetime
+        self._attempted = False  # start() was called: there may be something to remove
         self._started = False
 
     def run_args(self) -> list:
         """The `docker run` arguments. Every flag is a deliberate restriction."""
         return [
             "run", "--detach", "--init",
+            "--rm",                                    # removed as soon as it exits
             "--name", self.name,
             "--label", f"agentbox.run={self.run_id}",
+            "--label", f"agentbox.expires={self.expires_at:.0f}",
             "--network", "none",                       # no network, not even the host
             "--read-only",                             # root fs cannot be modified
             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=64m",
@@ -65,10 +115,13 @@ class DockerSandbox(Sandbox):
             "--memory", self.memory, "--memory-swap", self.memory,
             "--cpus", self.cpus,
             "--env", "HOME=/tmp",
-            self.image, "sleep", "infinity",
+            # The container's whole life: when this sleep ends it exits and,
+            # with --rm, is deleted, whether or not AgentBox is still alive.
+            self.image, "sleep", str(self.lifetime),
         ]
 
     def start(self) -> None:
+        self._attempted = True
         p = _docker(self.run_args(), timeout=60)
         if p.returncode != 0:
             raise SandboxError(f"could not start container: {p.stderr.decode(errors='replace').strip()[:500]}")
@@ -92,16 +145,23 @@ class DockerSandbox(Sandbox):
             raise SandboxError("sandbox returned malformed output") from e
 
     def stop(self) -> bool:
-        removed = not self._started
-        if self._started:
+        """Remove the container and confirm it is gone (two attempts).
+        Also runs after a failed start(): docker may have created it anyway."""
+        self._started = False
+        if not self._attempted:
+            return True
+        for _ in range(2):
             try:
-                removed = _docker(["rm", "-f", self.name], timeout=30).returncode == 0
+                _docker(["rm", "-f", self.name], timeout=30)
             except (SandboxError, subprocess.TimeoutExpired):
-                removed = False
-            self._started = False
-        return removed
+                pass
+            if not container_exists(self.name):
+                self._attempted = False
+                return True
+        return False  # still there; it will still remove itself at expires_at
 
     def describe(self) -> dict:
         return {"backend": "docker", "container": self.name, "image": self.image,
                 "network": "none", "workspace_mount": "/workspace",
-                "memory": self.memory, "pids_limit": self.pids}
+                "memory": self.memory, "pids_limit": self.pids,
+                "self_destruct_after_seconds": self.lifetime}

@@ -29,7 +29,7 @@ class RunHelper:
             f.write(raw_policy if raw_policy is not None else yaml.safe_dump(policy))
         kwargs = {}
         if sandbox is not None:
-            kwargs["sandbox_factory"] = sandbox if callable(sandbox) else (lambda rid, ws: sandbox)
+            kwargs["sandbox_factory"] = sandbox if callable(sandbox) else (lambda rid, ws, **kw: sandbox)
         data = run_task(task_path, policy_path, out, approval_mode="deny", approver=approver, **kwargs)
         with open(out) as f:
             assert json.load(f) == data, "trace on disk differs from returned trace"

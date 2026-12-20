@@ -190,6 +190,17 @@ class TraceCompleteness(unittest.TestCase):
         self.assertEqual([s["budget"] for s in over], ["max_seconds"])
         self.assertIn("seconds", over[0]["used"])
 
+    def test_container_lifetime_is_time_left_plus_margin(self):
+        seen = {}
+
+        def factory(run_id, workspace, lifetime_seconds):
+            seen["lifetime"] = lifetime_seconds
+            return FakeSandbox()
+
+        self.h.run([{"text": "x"}], policy(seconds=20), sandbox=factory)
+        self.assertGreater(seen["lifetime"], 20 + 30 - 2)
+        self.assertLessEqual(seen["lifetime"], 20 + 30)
+
     def test_sandbox_start_and_stop_recorded(self):
         t = self.h.run([call("shell", command="ls")], policy(), sandbox=FakeSandbox())
         types = [s["type"] for s in t["steps"]]

@@ -12,7 +12,11 @@ def _stop(signum, frame):
 
 
 def cmd_run(args) -> int:
+    # SIGTERM (kill), SIGHUP (terminal closed) and Ctrl-C (KeyboardInterrupt)
+    # all end the run as "stopped" with the container removed. SIGKILL cannot
+    # be caught; for that the container removes itself (see sandbox/docker.py).
     signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGHUP, _stop)
     data = run_task(args.task, args.policy, args.out, approval_mode=args.approval)
     used = data.get("budget_used", {})
     print(f"agentbox: {data['status']} ({data['reason']}); {len(data['steps'])} steps, "

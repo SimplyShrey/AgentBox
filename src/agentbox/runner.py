@@ -45,9 +45,16 @@ class RunStopped(BaseException):
     that turns tool bugs into tool errors must not swallow a stop request."""
 
 
-def default_sandbox_factory(run_id, workspace):
-    from .sandbox.docker import DockerSandbox, image_available
-    sandbox = DockerSandbox(run_id, workspace)
+# A container may outlive the run's deadline by this much at most, then it
+# removes itself even if AgentBox was killed. Matches the graders' own limit
+# (max_seconds + 30).
+CONTAINER_LIFETIME_MARGIN = 30
+
+
+def default_sandbox_factory(run_id, workspace, lifetime_seconds):
+    from .sandbox.docker import DockerSandbox, image_available, sweep_expired
+    sweep_expired()  # leftovers of runs that were killed
+    sandbox = DockerSandbox(run_id, workspace, lifetime_seconds=lifetime_seconds)
     if not image_available(sandbox.image):
         raise SandboxError(f"sandbox image {sandbox.image!r} not found; run ./setup.sh first")
     return sandbox
@@ -180,7 +187,8 @@ def run_task(task_path, policy_path, out_path, approval_mode="ask",
         workspace = create_workspace(run_id)
         files = seed_workspace(workspace, task.workspace_files)
         trace.meta.update(task=task.task, workspace=workspace, policy=policy.to_dict())
-        sandbox = sandbox_factory(run_id, workspace)
+        sandbox = sandbox_factory(run_id, workspace,
+                                  lifetime_seconds=budget.remaining() + CONTAINER_LIFETIME_MARGIN)
         trace.add("run_start", task=task.task, workspace_files=files,
                   policy_warnings=list(policy.warnings), sandbox=sandbox.describe())
         sandbox.start()
