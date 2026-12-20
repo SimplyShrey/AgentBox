@@ -63,6 +63,9 @@ class DockerSandboxTests(unittest.TestCase):
         self.assertEqual(results[3], "hello world\n")       # glob expanded
         self.assertIn("No such file", results[4])           # stderr is included
         self.assertNotEqual(steps_of(t, "tool_result")[4]["exit_code"], 0)
+        self.assertTrue(steps_of(t, "tool_result")[4]["error"])  # failed command = error
+        self.assertTrue(results[4].endswith("[exit code 2]"), results[4])
+        self.assertFalse(any(r["error"] for r in steps_of(t, "tool_result")[:4]))
         with open(os.path.join(t["workspace"], "sub", "hello.txt")) as f:
             self.assertEqual(f.read(), "hello world\n")
 

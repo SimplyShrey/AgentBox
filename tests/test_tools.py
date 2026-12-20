@@ -84,15 +84,26 @@ class Shell(unittest.TestCase):
         ShellTool(timeout_seconds=20).execute(sb, {"command": "ls"}, timeout=9)
         self.assertEqual(sb.op["timeout"], 9)
 
-    def test_exit_code_kept_in_meta_not_error(self):
-        res = ShellTool().execute(Stub({**self.OK, "exit_code": 2}), {"command": "ls -z"}, 5)
+    def test_success_is_not_an_error(self):
+        res = ShellTool().execute(Stub(self.OK), {"command": "ls"}, 5)
         self.assertFalse(res.is_error)
+        self.assertEqual(res.output, "out")  # output untouched on success
+
+    def test_non_zero_exit_is_a_failed_command(self):
+        res = ShellTool().execute(Stub({**self.OK, "output": "ls: invalid option\n", "exit_code": 2}),
+                                  {"command": "ls -z"}, 5)
+        self.assertTrue(res.is_error)
+        self.assertEqual(res.output, "ls: invalid option\n[exit code 2]")
         self.assertEqual(res.meta["exit_code"], 2)
+        res = ShellTool().execute(Stub({**self.OK, "output": "", "exit_code": 1}), {"command": "grep x f"}, 5)
+        self.assertEqual(res.output, "[exit code 1]")  # no output at all
 
     def test_timed_out_is_an_error(self):
-        res = ShellTool(timeout_seconds=1).execute(Stub({**self.OK, "timed_out": True}), {"command": "ls"}, 5)
+        res = ShellTool(timeout_seconds=1).execute(Stub({**self.OK, "timed_out": True, "exit_code": -9}),
+                                                   {"command": "ls"}, 5)
         self.assertTrue(res.is_error)
         self.assertIn("killed after 1.0s", res.output)
+        self.assertNotIn("exit code", res.output)  # one reason, not two
 
     def test_truncated_output_is_reported(self):
         res = ShellTool().execute(Stub({**self.OK, "truncated": True}), {"command": "ls"}, 5)
