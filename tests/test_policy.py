@@ -1,8 +1,11 @@
 """Unit tests: policy loading and every rule's decision."""
+import tempfile
 import unittest
 
+import yaml
+
 import _setup  # noqa: F401
-from agentbox.policy import PolicyEngine, PolicyError, ToolCall, policy_from_dict
+from agentbox.policy import PolicyEngine, PolicyError, ToolCall, load_policy, policy_from_dict
 from agentbox.tools import build_registry
 
 
@@ -39,6 +42,22 @@ class Schema(unittest.TestCase):
                     {"budget": {"max_tool_calls": True}}, {"tools": {"shell": {"allowed_commands": [1]}}}]:
             with self.subTest(bad=bad), self.assertRaises(PolicyError):
                 policy_from_dict(bad)
+
+    def test_nan_and_infinity_rejected(self):
+        # YAML's .nan / .inf: NaN would disable the time limit, inf would crash int()
+        for key in ("max_tool_calls", "max_seconds"):
+            for value in (".nan", ".inf", "-.inf"):
+                with self.subTest(key=key, value=value), self.assertRaises(PolicyError):
+                    policy_from_dict(yaml.safe_load(f"budget: {{{key}: {value}}}"))
+        with self.assertRaises(PolicyError):
+            policy_from_dict({"tools": {"shell": {"timeout_seconds": float("nan")}}})
+
+    def test_nan_policy_file_gives_clear_error(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("budget:\n  max_seconds: .nan\n")
+        with self.assertRaises(PolicyError) as cm:
+            load_policy(f.name)
+        self.assertIn("finite", str(cm.exception))
 
 
 class Rules(unittest.TestCase):

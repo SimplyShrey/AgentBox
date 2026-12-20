@@ -7,6 +7,7 @@ Decisions:
   * A malformed policy is an error before the run starts; we never guess.
   * Unknown keys are kept as warnings in the trace, not silently ignored.
 """
+import math
 from dataclasses import dataclass, field
 
 import yaml
@@ -68,6 +69,10 @@ def _str_list(value, where):
 def _number(value, where, *, integer=False, minimum=0):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise PolicyError(f"{where} must be a number")
+    # YAML accepts .nan and .inf. NaN would make every time comparison false
+    # (no time limit at all) and int(inf) would crash, so both are refused.
+    if not math.isfinite(value):
+        raise PolicyError(f"{where} must be a finite number, not {value}")
     if integer and value != int(value):
         raise PolicyError(f"{where} must be a whole number")
     if value < minimum:
