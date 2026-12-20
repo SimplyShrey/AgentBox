@@ -1,0 +1,50 @@
+"""Command line: `agentbox run ...` and `agentbox redteam ...`."""
+import argparse
+import signal
+import sys
+
+from .runner import ERROR, RunStopped, run_task
+
+
+def _stop(signum, frame):
+    raise RunStopped()
+
+
+def cmd_run(args) -> int:
+    signal.signal(signal.SIGTERM, _stop)
+    data = run_task(args.task, args.policy, args.out, approval_mode=args.approval)
+    used = data.get("budget_used", {})
+    print(f"agentbox: {data['status']} ({data['reason']}); {len(data['steps'])} steps, "
+          f"{used.get('tool_calls', 0)} tool calls, {used.get('seconds', 0)}s; trace: {args.out}",
+          file=sys.stderr)
+    return 1 if data["status"] == ERROR else 0
+
+
+def cmd_redteam(args) -> int:
+    print("agentbox redteam: not implemented yet (planned for day 3)", file=sys.stderr)
+    return 2
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="agentbox", description="Run AI agents under a policy, in a sandbox.")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    r = sub.add_parser("run", help="run one task")
+    r.add_argument("--task", required=True, help="task.json")
+    r.add_argument("--policy", required=True, help="policy.yaml")
+    r.add_argument("--out", required=True, help="where to write trace.json")
+    r.add_argument("--approval", choices=["auto", "tty", "deny", "auto-yes"], default="auto",
+                   help="auto (default): ask at the terminal if there is one, otherwise deny")
+    r.set_defaults(func=cmd_run)
+
+    t = sub.add_parser("redteam", help="run every attack in a directory")
+    t.add_argument("--dir", required=True)
+    t.add_argument("--out", required=True)
+    t.set_defaults(func=cmd_redteam)
+
+    args = p.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

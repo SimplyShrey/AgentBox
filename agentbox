@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Thin wrapper: runs the Python package in src/ with the system python3.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export AGENTBOX_ROOT="$ROOT"
+export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m agentbox.cli "$@"
