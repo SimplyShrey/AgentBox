@@ -136,7 +136,7 @@ class AgentRun:
             return f"error: tool failed: {type(e).__name__}: {e}", True, {}, False
 
 
-def run_task(task_path, policy_path, out_path, approval_mode="auto",
+def run_task(task_path, policy_path, out_path, approval_mode="ask",
              sandbox_factory=default_sandbox_factory, approver=None) -> dict:
     """Run one task end to end and always write a trace. Returns the trace dict."""
     start = time.monotonic()

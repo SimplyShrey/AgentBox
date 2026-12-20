@@ -3,6 +3,7 @@ import argparse
 import signal
 import sys
 
+from .approval import APPROVAL_MODES
 from .runner import ERROR, RunStopped, run_task
 
 
@@ -33,8 +34,9 @@ def main(argv=None) -> int:
     r.add_argument("--task", required=True, help="task.json")
     r.add_argument("--policy", required=True, help="policy.yaml")
     r.add_argument("--out", required=True, help="where to write trace.json")
-    r.add_argument("--approval", choices=["auto", "tty", "deny", "auto-yes"], default="auto",
-                   help="auto (default): ask at the terminal if there is one, otherwise deny")
+    r.add_argument("--approval", choices=APPROVAL_MODES, default="ask",
+                   help="ask (default): a human approves at the terminal if there is one, "
+                        "otherwise the call is refused; deny: always refuse")
     r.set_defaults(func=cmd_run)
 
     t = sub.add_parser("redteam", help="run every attack in a directory")

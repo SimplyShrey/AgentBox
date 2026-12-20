@@ -1,8 +1,17 @@
-"""A fake sandbox for tests that should not need Docker."""
+"""Test doubles: a fake sandbox (no Docker) and a test-only approver."""
 import time
 
 import _setup  # noqa: F401
+from agentbox.approval import ApprovalResult, Approver
 from agentbox.sandbox import Sandbox, SandboxTimeout
+
+
+class ApproveAllForTests(Approver):
+    """Approves every request. Lives in tests/ on purpose: AgentBox itself
+    has no way to approve calls without a human."""
+
+    def request(self, tool, args, reason, timeout):
+        return ApprovalResult(True, "test", "approved by a test")
 
 
 class FakeSandbox(Sandbox):

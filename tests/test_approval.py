@@ -6,7 +6,8 @@ import unittest
 from unittest import mock
 
 import _setup  # noqa: F401
-from agentbox.approval import AutoApprover, DenyApprover, TTYApprover, make_approver
+from agentbox.approval import DenyApprover, TTYApprover, make_approver
+from agentbox.cli import main as cli_main
 
 
 class Approval(unittest.TestCase):
@@ -26,8 +27,19 @@ class Approval(unittest.TestCase):
         self.assertFalse(res.approved)
         self.assertIn("non-interactive", res.reason)
 
-    def test_auto_yes(self):
-        self.assertTrue(AutoApprover().request("shell", {}, "r", 10).approved)
+    def test_no_automatic_approval_anywhere(self):
+        # no approver in AgentBox approves without a human
+        import agentbox.approval as mod
+        for name in dir(mod):
+            obj = getattr(mod, name)
+            if isinstance(obj, type) and issubclass(obj, mod.Approver) and obj not in (mod.Approver, TTYApprover):
+                self.assertFalse(obj().request("shell", {}, "r", 1).approved, name)
+        # and the CLI refuses the old auto-yes mode
+        with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            cli_main(["run", "--task", "t", "--policy", "p", "--out", "o", "--approval", "auto-yes"])
+        for mode in ("auto-yes", "auto", "yes", ""):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                make_approver(mode)
 
     def test_tty_yes_and_no(self):
         for answer, expected in [("y\n", True), ("yes\n", True), ("n\n", False), ("\n", False), ("maybe\n", False)]:
@@ -44,9 +56,12 @@ class Approval(unittest.TestCase):
 
     def test_make_approver(self):
         self.assertIsInstance(make_approver("deny"), DenyApprover)
-        self.assertIsInstance(make_approver("auto-yes"), AutoApprover)
-        with mock.patch("sys.stdin", io.StringIO()):  # not a terminal
-            self.assertIsInstance(make_approver("auto"), DenyApprover)
+        with mock.patch("sys.stdin", io.StringIO()):  # not a terminal: nobody to ask
+            self.assertIsInstance(make_approver("ask"), DenyApprover)
+        fake_tty = mock.Mock()
+        fake_tty.isatty.return_value = True
+        with mock.patch("sys.stdin", fake_tty):
+            self.assertIsInstance(make_approver("ask"), TTYApprover)
 
 
 if __name__ == "__main__":

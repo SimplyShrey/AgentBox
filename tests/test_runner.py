@@ -7,9 +7,8 @@ import time
 import unittest
 
 import _setup
-from fakes import FakeSandbox
+from fakes import ApproveAllForTests, FakeSandbox
 from runhelpers import RunHelper, call, policy, steps_of
-from agentbox.approval import AutoApprover
 from agentbox.runner import RunStopped
 from agentbox.sandbox import SandboxError
 
@@ -90,7 +89,7 @@ class Spec(unittest.TestCase):
     def test_approval_granted_executes(self):
         fake = FakeSandbox()
         self.h.run([call("shell", command="ls")], policy(approval=["shell"]), sandbox=fake,
-                   approver=AutoApprover())
+                   approver=ApproveAllForTests())
         self.assertEqual(len(fake.ops), 1)
 
     def test_max_seconds_stops_run_with_slow_command(self):
