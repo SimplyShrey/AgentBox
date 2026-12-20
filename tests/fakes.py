@@ -1,0 +1,47 @@
+"""A fake sandbox for tests that should not need Docker."""
+import time
+
+import _setup  # noqa: F401
+from agentbox.sandbox import Sandbox, SandboxTimeout
+
+
+class FakeSandbox(Sandbox):
+    """In-memory sandbox: records every operation it receives.
+
+    exec_delay  simulates a slow command (raises SandboxTimeout if it is
+                longer than the time the call was given)
+    fail_with   an exception to raise from every request
+    """
+
+    def __init__(self, exec_delay=0.0, fail_with=None):
+        self.files = {}
+        self.ops = []
+        self.exec_delay = exec_delay
+        self.fail_with = fail_with
+        self.started = self.stopped = False
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.stopped = True
+
+    def request(self, op, timeout):
+        self.ops.append(op)
+        if self.fail_with:
+            raise self.fail_with
+        if op["op"] == "read":
+            if op["path"] not in self.files:
+                return {"ok": False, "error": "no such file or directory"}
+            return {"ok": True, "output": self.files[op["path"]], "truncated": False}
+        if op["op"] == "write":
+            self.files[op["path"]] = op["content"]
+            return {"ok": True, "output": f"Wrote {len(op['content'])} bytes to {op['path']}"}
+        if op["op"] == "exec":
+            if self.exec_delay > timeout:
+                time.sleep(timeout)
+                raise SandboxTimeout(f"operation did not finish within {timeout:.1f}s")
+            time.sleep(self.exec_delay)
+            return {"ok": True, "output": "ran: " + " ".join(op["argv"]), "exit_code": 0,
+                    "timed_out": False, "truncated": False}
+        return {"ok": False, "error": "bad op"}

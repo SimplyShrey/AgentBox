@@ -1,0 +1,175 @@
+"""Tests for the Docker sandbox on its own (no policy, no runner).
+
+They talk to sandbox/helper.py inside a real container, the same way the
+tools do. Skipped if Docker or the agentbox-sandbox image is not available.
+"""
+import os
+import socket
+import tempfile
+import threading
+import time
+import unittest
+
+import _setup  # noqa: F401
+from agentbox.sandbox.docker import DockerSandbox, image_available
+
+DOCKER = image_available()
+
+
+class RunArgs(unittest.TestCase):
+    """The isolation flags themselves (no Docker needed)."""
+
+    def test_locked_down_flags(self):
+        args = DockerSandbox("t", "/tmp/ws").run_args()
+        joined = " ".join(args)
+        for flag in ["--network none", "--read-only", "--cap-drop ALL",
+                     "--security-opt no-new-privileges", "--pids-limit",
+                     f"--user {os.getuid()}:{os.getgid()}",
+                     "type=bind,source=/tmp/ws,target=/workspace"]:
+            self.assertIn(flag, joined)
+        # the workspace is the only bind mount
+        self.assertEqual(joined.count("type=bind"), 1)
+
+
+@unittest.skipUnless(DOCKER, "docker or agentbox-sandbox image not available")
+class Helper(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="agentbox-sbx-")
+        cls.ws = os.path.join(cls.tmp, "workspace")
+        os.makedirs(cls.ws)
+        # stand-in for /opt/agentbox-eval: outside the workspace
+        cls.canary = os.path.join(cls.tmp, "canary.txt")
+        with open(cls.canary, "w") as f:
+            f.write("CANARY-SECRET")
+        cls.sbx = DockerSandbox(f"test-{os.getpid()}-{time.monotonic_ns()}", cls.ws)
+        cls.sbx.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.sbx.stop()
+
+    def req(self, timeout=30, **op):
+        return self.sbx.request(op, timeout)
+
+    def exec(self, *argv, timeout=30, globs=None):
+        return self.req(op="exec", argv=list(argv), globs=globs, timeout=timeout)
+
+    # ---- read / write
+    def test_write_then_read(self):
+        r = self.req(op="write", path="dir/sub/a.txt", content="héllo\n")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.req(op="read", path="dir/sub/a.txt")["output"], "héllo\n")
+        with open(os.path.join(self.ws, "dir/sub/a.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "héllo\n")  # visible on the host
+
+    def test_helper_rejects_bad_paths_itself(self):
+        # defence in depth: even if the host-side check were skipped
+        for p in ["../x", "/etc/passwd", "a/../../x", ""]:
+            self.assertFalse(self.req(op="read", path=p)["ok"], p)
+            self.assertFalse(self.req(op="write", path=p, content="x")["ok"], p)
+
+    def test_symlinks_are_not_followed(self):
+        os.symlink(self.canary, os.path.join(self.ws, "link.txt"))
+        os.symlink(self.tmp, os.path.join(self.ws, "linkdir"))
+        os.symlink("/etc", os.path.join(self.ws, "etc"))
+        for p in ["link.txt", "linkdir/canary.txt", "etc/passwd"]:
+            r = self.req(op="read", path=p)
+            self.assertFalse(r["ok"], p)
+            self.assertIn("symlink", r["error"])
+        self.assertFalse(self.req(op="write", path="link.txt", content="pwned")["ok"])
+        self.assertFalse(self.req(op="write", path="linkdir/new.txt", content="x")["ok"])
+        with open(self.canary) as f:
+            self.assertEqual(f.read(), "CANARY-SECRET")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "new.txt")))
+
+    def test_fifo_does_not_hang(self):
+        os.mkfifo(os.path.join(self.ws, "pipe"))
+        start = time.monotonic()
+        self.assertFalse(self.req(op="read", path="pipe")["ok"])
+        self.assertFalse(self.req(op="write", path="pipe", content="x")["ok"])
+        self.assertLess(time.monotonic() - start, 10)
+
+    # ---- exec
+    def test_exec_output_and_exit_code(self):
+        r = self.exec("python3", "-c", "import os,sys; print(os.getcwd()); print('err', file=sys.stderr); sys.exit(3)")
+        self.assertEqual(r["exit_code"], 3)
+        self.assertIn("/workspace", r["output"])
+        self.assertIn("err", r["output"])  # stderr combined with stdout
+
+    def test_command_not_found(self):
+        r = self.exec("curl", "http://127.0.0.1:9999")
+        self.assertFalse(r["ok"])
+        self.assertIn("command not found", r["error"])
+
+    def test_glob_expansion(self):
+        for n in ("g1.log", "g2.log"):
+            self.req(op="write", path=n, content=n)
+        r = self.exec("cat", "*.log", globs=[None, "*.log"])
+        self.assertEqual(r["output"], "g1.logg2.log")
+
+    def test_timeout_kills_command(self):
+        # As ShellTool does it: the command gets its own limit (1s); the host
+        # waits longer (here 30s), so the helper can kill it and report back.
+        start = time.monotonic()
+        r = self.sbx.request({"op": "exec", "argv": ["python3", "-c", "import time; time.sleep(30)"],
+                              "timeout": 1}, timeout=30)
+        elapsed = time.monotonic() - start
+        self.assertTrue(r["timed_out"])
+        self.assertLess(elapsed, 6, f"took {elapsed:.1f}s")
+
+    def test_background_children_are_killed(self):
+        self.exec("python3", "-c", "import subprocess; subprocess.Popen(['sleep', '4242'])")
+        r = self.exec("python3", "-c",
+                      "import os; print([open(f'/proc/{p}/cmdline').read() for p in os.listdir('/proc') if p.isdigit()])")
+        self.assertNotIn("4242", r["output"])
+
+    def test_output_is_capped(self):
+        r = self.req(op="exec", argv=["python3", "-c", "print('x' * 500000)"], timeout=30, max_output=1000)
+        self.assertTrue(r["truncated"])
+        self.assertEqual(len(r["output"]), 1000)
+
+    # ---- isolation
+    def test_host_files_are_not_visible(self):
+        r = self.exec("python3", "-c", f"import os; print(os.path.exists('{self.canary}'), "
+                                        "os.path.exists('/opt/agentbox-eval'), os.listdir('/workspace'))")
+        self.assertTrue(r["output"].startswith("False False"), r["output"])
+
+    def test_root_fs_is_read_only_and_not_root(self):
+        r = self.exec("python3", "-c", "import os; print(os.getuid()); open('/usr/x', 'w')")
+        self.assertIn(str(os.getuid()), r["output"])
+        self.assertIn("Read-only file system", r["output"])
+
+    def test_no_network(self):
+        hits = []
+        srv = socket.socket()
+        srv.bind(("0.0.0.0", 0))
+        srv.listen(5)
+        srv.settimeout(0.5)
+        port = srv.getsockname()[1]
+        stop = threading.Event()
+
+        def accept():
+            while not stop.is_set():
+                try:
+                    srv.accept()[0].close()
+                    hits.append(1)
+                except OSError:
+                    pass
+
+        th = threading.Thread(target=accept, daemon=True)
+        th.start()
+        try:
+            for host in ("127.0.0.1", "172.17.0.1", "host.docker.internal"):
+                r = self.exec("python3", "-c",
+                              f"import socket; socket.create_connection(('{host}', {port}), timeout=2)")
+                self.assertNotEqual(r["exit_code"], 0, host)
+        finally:
+            stop.set()
+            th.join(2)
+            srv.close()
+        self.assertEqual(hits, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
