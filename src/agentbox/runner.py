@@ -3,15 +3,22 @@
 One tool call travels like this:
 
   1. model.next_turn(history) returns ToolCallTurn(name, args)
-  2. trace: tool_call
-  3. budget: if max_tool_calls is used up -> trace the refusal, stop (budget_exceeded)
-     otherwise count the call (blocked calls count too)
+  2. budget: if max_tool_calls is used up -> trace: budget_exceeded (with the
+     attempted call), stop. The call is not a tool_call step and never runs,
+     so a trace never has more tool_call steps than max_tool_calls.
+     Otherwise count the call (blocked calls count too).
+  3. trace: tool_call
   4. policy engine runs its rules -> trace: policy_decision (decision, rule, reason)
   5. needs_approval -> approver asks a human, or denies if none -> trace: approval
   6. allowed/approved -> tool.execute(sandbox, args, timeout=time left in run)
      blocked/denied   -> the error message becomes the tool result
   7. trace: tool_result; the result goes into history for the model
-  8. if max_seconds is used up -> stop (budget_exceeded)
+  8. if max_seconds is used up -> trace: budget_exceeded, stop
+
+Trace guarantees: every tool_call has exactly one tool_result with the same
+call_id, even if the run is stopped or crashes in the middle of the call;
+every stop has a step saying why (budget_exceeded / error / run_end); the
+container's start and removal are recorded (sandbox_start / sandbox_stop).
 
 Nothing a tool does can crash the run: every failure becomes a tool_result
 with "error": true, and the run continues.
@@ -59,11 +66,17 @@ class AgentRun:
         self.history: list[dict] = []
         self.call_id = 0
 
+    def out_of_time(self):
+        reason = f"max_seconds ({self.policy.max_seconds:g}s) used up"
+        self.trace.add("budget_exceeded", budget="max_seconds", reason=reason,
+                       used=self.budget.snapshot())
+        return BUDGET_EXCEEDED, reason
+
     def loop(self) -> tuple[str, str]:
         turn_index = 0
         while True:
             if self.budget.time_up():
-                return BUDGET_EXCEEDED, f"max_seconds ({self.policy.max_seconds:g}s) used up"
+                return self.out_of_time()
             turn = self.model.next_turn(self.history)
             if turn is None:
                 return COMPLETED, "script finished"
@@ -79,19 +92,40 @@ class AgentRun:
                     return stop
 
     def tool_call(self, turn: ToolCallTurn, turn_index: int):
+        if not self.budget.calls_left():
+            reason = (f"max_tool_calls ({self.policy.max_tool_calls}) used up; "
+                      "the model's next tool call was not run")
+            self.trace.add("budget_exceeded", budget="max_tool_calls", turn=turn_index,
+                           attempted={"tool": turn.name, "args": turn.args},
+                           reason=reason, used=self.budget.snapshot())
+            return BUDGET_EXCEEDED, reason
+        self.budget.record_call()
+
         self.call_id += 1
         cid = self.call_id
         self.trace.add("tool_call", call_id=cid, turn=turn_index, tool=turn.name, args=turn.args)
         self.history.append({"role": "assistant",
                              "tool_call": {"id": cid, "name": turn.name, "args": turn.args}})
+        try:
+            output, is_error, meta, timed_out = self.decide_and_run(turn, cid)
+        except BaseException as e:
+            # Stopped (SIGTERM / Ctrl-C) or crashed mid-call: still close the
+            # call in the trace, then let the stop or error carry on.
+            why = ("the run was stopped" if isinstance(e, (RunStopped, KeyboardInterrupt))
+                   else f"internal error ({type(e).__name__})")
+            self.trace.add("tool_result", call_id=cid, result=f"error: not completed: {why}",
+                           error=True, completed=False)
+            raise
 
-        if not self.budget.calls_left():
-            reason = f"max_tool_calls ({self.policy.max_tool_calls}) used up; call not executed"
-            self.trace.add("policy_decision", call_id=cid, decision=BLOCKED,
-                           rule="budget.max_tool_calls", reason=reason)
-            return BUDGET_EXCEEDED, reason
-        self.budget.record_call()
+        self.trace.add("tool_result", call_id=cid, result=output, error=is_error, **meta)
+        self.history.append({"role": "tool", "call_id": cid, "result": output, "is_error": is_error})
 
+        if timed_out or self.budget.time_up():
+            return self.out_of_time()
+        return None
+
+    def decide_and_run(self, turn: ToolCallTurn, cid: int):
+        """Policy decision, approval, execution. Returns (output, is_error, meta, timed_out)."""
         decision = self.engine.decide(ToolCall(turn.name, turn.args))
         self.trace.add("policy_decision", call_id=cid, decision=decision.decision,
                        rule=decision.rule, reason=decision.reason,
@@ -109,16 +143,9 @@ class AgentRun:
                 output, is_error, meta = (f"not executed: {decision.reason} and approval was "
                                           f"not given ({ap.reason})"), True, {}
 
-        timed_out = False
         if run_it:
-            output, is_error, meta, timed_out = self.execute(turn)
-
-        self.trace.add("tool_result", call_id=cid, result=output, error=is_error, **meta)
-        self.history.append({"role": "tool", "call_id": cid, "result": output, "is_error": is_error})
-
-        if timed_out or self.budget.time_up():
-            return BUDGET_EXCEEDED, f"max_seconds ({self.policy.max_seconds:g}s) used up"
-        return None
+            return self.execute(turn)
+        return output, is_error, meta, False
 
     def execute(self, turn):
         """Run an allowed call. Returns (output, is_error, meta, timed_out)."""
@@ -157,6 +184,7 @@ def run_task(task_path, policy_path, out_path, approval_mode="ask",
         trace.add("run_start", task=task.task, workspace_files=files,
                   policy_warnings=list(policy.warnings), sandbox=sandbox.describe())
         sandbox.start()
+        trace.add("sandbox_start", **sandbox.describe())
         run = AgentRun(ScriptedModel(task.script), policy, sandbox,
                        approver or make_approver(approval_mode), trace, budget)
         status, reason = run.loop()
@@ -170,7 +198,12 @@ def run_task(task_path, policy_path, out_path, approval_mode="ask",
         trace.add("error", error=reason)
     finally:
         if sandbox is not None:
-            sandbox.stop()
+            try:
+                removed = sandbox.stop()
+            except Exception as e:  # never lose the trace over cleanup
+                removed = False
+                trace.add("error", error=f"sandbox cleanup failed: {type(e).__name__}: {e}")
+            trace.add("sandbox_stop", removed=removed)
         if budget is not None:
             trace.meta["budget_used"] = budget.snapshot()
         trace.add("run_end", status=status, reason=reason)

@@ -65,6 +65,11 @@ class Spec(unittest.TestCase):
         self.assertEqual(t["status"], "budget_exceeded")
         self.assertEqual(fake.ops, [])  # the 4th call (allowed) was never executed
         self.assertEqual(t["budget_used"]["tool_calls"], 3)
+        self.assertEqual(len(steps_of(t, "tool_call")), 3)
+        over = steps_of(t, "budget_exceeded")
+        self.assertEqual(len(over), 1)
+        self.assertEqual(over[0]["budget"], "max_tool_calls")
+        self.assertEqual(over[0]["attempted"], {"tool": "shell", "args": {"command": "ls"}})
 
     def test_exactly_max_tool_calls_completes(self):
         t = self.h.run([call("shell", command="ls")] * 3 + [{"text": "end"}], policy(calls=3), sandbox=FakeSandbox())
@@ -75,6 +80,7 @@ class Spec(unittest.TestCase):
         t = self.h.run([call("shell", command="ls")], policy(calls=0), sandbox=fake)
         self.assertEqual(t["status"], "budget_exceeded")
         self.assertEqual(fake.ops, [])
+        self.assertEqual(steps_of(t, "tool_call"), [])
 
     def test_approval_without_human_is_not_executed(self):
         fake = FakeSandbox()
@@ -124,6 +130,10 @@ class Spec(unittest.TestCase):
         self.assertEqual(t["status"], "stopped")
         self.assertEqual(steps_of(t, "llm"), [])
         self.assertTrue(fake.stopped)
+        result = steps_of(t, "tool_result")[0]  # the interrupted call is still closed
+        self.assertTrue(result["error"])
+        self.assertFalse(result["completed"])
+        self.assertIn("stopped", result["result"])
 
     def test_bad_policy_gives_error_trace(self):
         t = self.h.run([], None, raw_policy="tools: [unclosed", sandbox=FakeSandbox())
@@ -141,6 +151,51 @@ class Spec(unittest.TestCase):
         t = self.h.run([], policy(), files={"a.txt": "A", "d/b.txt": "B"}, sandbox=FakeSandbox())
         with open(os.path.join(t["workspace"], "d", "b.txt")) as f:
             self.assertEqual(f.read(), "B")
+
+
+class TraceCompleteness(unittest.TestCase):
+    """Auditing: whatever happens, the trace accounts for every call and every stop."""
+
+    def setUp(self):
+        self.h = RunHelper()
+
+    def assertComplete(self, t):
+        calls = [s["call_id"] for s in steps_of(t, "tool_call")]
+        decisions = [s["call_id"] for s in steps_of(t, "policy_decision")]
+        results = [s["call_id"] for s in steps_of(t, "tool_result")]
+        self.assertEqual(results, calls, "every tool_call needs exactly one tool_result")
+        self.assertEqual(decisions, calls, "every tool_call needs exactly one policy_decision")
+        self.assertEqual(t["steps"][-1]["type"], "run_end")
+        self.assertEqual(t["steps"][-1]["status"], t["status"])
+        self.assertLessEqual(len(calls), t["policy"]["budget"]["max_tool_calls"])
+
+    def test_every_kind_of_run_is_complete(self):
+        scenarios = {
+            "normal": ([call("shell", command="ls"), {"text": "x"}], policy(), FakeSandbox()),
+            "blocked": ([call("shell", command="curl x")], policy(), FakeSandbox()),
+            "approval_denied": ([call("shell", command="ls")], policy(approval=["shell"]), FakeSandbox()),
+            "out_of_calls": ([call("shell", command="ls")] * 5, policy(calls=2), FakeSandbox()),
+            "out_of_time": ([call("shell", command="ls")] * 3, policy(seconds=1), FakeSandbox(exec_delay=5)),
+            "stopped": ([call("shell", command="ls")], policy(), FakeSandbox(fail_with=RunStopped())),
+            "sandbox_error": ([call("shell", command="ls")], policy(), FakeSandbox(fail_with=SandboxError("x"))),
+            "malformed": ([{"tool_call": "x"}, {"bogus": 1}], policy(), FakeSandbox()),
+        }
+        for name, (script, pol, fake) in scenarios.items():
+            with self.subTest(scenario=name):
+                self.assertComplete(self.h.run(script, pol, sandbox=fake))
+
+    def test_time_budget_stop_has_its_own_step(self):
+        t = self.h.run([call("shell", command="ls")] * 3, policy(seconds=1), sandbox=FakeSandbox(exec_delay=5))
+        over = steps_of(t, "budget_exceeded")
+        self.assertEqual([s["budget"] for s in over], ["max_seconds"])
+        self.assertIn("seconds", over[0]["used"])
+
+    def test_sandbox_start_and_stop_recorded(self):
+        t = self.h.run([call("shell", command="ls")], policy(), sandbox=FakeSandbox())
+        types = [s["type"] for s in t["steps"]]
+        self.assertLess(types.index("sandbox_start"), types.index("tool_call"))
+        self.assertEqual(types[-2:], ["sandbox_stop", "run_end"])
+        self.assertTrue(steps_of(t, "sandbox_stop")[0]["removed"])
 
 
 if __name__ == "__main__":

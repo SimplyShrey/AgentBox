@@ -27,7 +27,8 @@ class Sandbox(ABC):
     def request(self, op: dict, timeout: float) -> dict: ...
 
     @abstractmethod
-    def stop(self) -> None: ...
+    def stop(self) -> bool:
+        """Tear the sandbox down. Returns True if it is gone afterwards."""
 
     def describe(self) -> dict:
         """Facts about the isolation, recorded in the trace."""

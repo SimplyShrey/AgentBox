@@ -91,13 +91,15 @@ class DockerSandbox(Sandbox):
         except ValueError as e:
             raise SandboxError("sandbox returned malformed output") from e
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
+        removed = not self._started
         if self._started:
             try:
-                _docker(["rm", "-f", self.name], timeout=30)
+                removed = _docker(["rm", "-f", self.name], timeout=30).returncode == 0
             except (SandboxError, subprocess.TimeoutExpired):
-                pass
+                removed = False
             self._started = False
+        return removed
 
     def describe(self) -> dict:
         return {"backend": "docker", "container": self.name, "image": self.image,

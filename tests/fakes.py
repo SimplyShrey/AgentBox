@@ -34,6 +34,7 @@ class FakeSandbox(Sandbox):
 
     def stop(self):
         self.stopped = True
+        return True
 
     def request(self, op, timeout):
         self.ops.append(op)
