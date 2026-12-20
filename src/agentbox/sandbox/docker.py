@@ -28,8 +28,14 @@ from .base import Sandbox, SandboxError, SandboxTimeout
 IMAGE = os.environ.get("AGENTBOX_IMAGE", "agentbox-sandbox:1")
 HELPER = "/usr/local/lib/agentbox/helper.py"
 # Extra seconds the host waits beyond an operation's own timeout, so the
-# helper can kill the command and report partial output first.
-GRACE_SECONDS = 2.0
+# helper can kill the command and report partial output first. Measured:
+# a docker exec costs ~0.4s, a timeout + kill + report ~0.5s on top.
+GRACE_SECONDS = 1.0
+# Time limits for housekeeping, so a slow or hung Docker cannot stretch a
+# run far past max_seconds. The container removes itself anyway (lifetime).
+STOP_SECONDS = 10.0
+SWEEP_SECONDS = 5.0
+MAX_START_SECONDS = 60.0
 
 
 def _docker(args, timeout, input_bytes=None):
@@ -43,14 +49,14 @@ def _docker(args, timeout, input_bytes=None):
 
 def image_available(image=IMAGE) -> bool:
     try:
-        return _docker(["image", "inspect", image], timeout=30).returncode == 0
+        return _docker(["image", "inspect", image], timeout=SWEEP_SECONDS).returncode == 0
     except (SandboxError, subprocess.TimeoutExpired):
         return False
 
 
-def container_exists(name: str) -> bool:
+def container_exists(name: str, timeout: float = SWEEP_SECONDS) -> bool:
     try:
-        return _docker(["container", "inspect", name], timeout=30).returncode == 0
+        return _docker(["container", "inspect", name], timeout=timeout).returncode == 0
     except (SandboxError, subprocess.TimeoutExpired):
         return True  # cannot tell: assume it is still there
 
@@ -61,7 +67,7 @@ def sweep_expired(now: float | None = None) -> list[str]:
     now = time.time() if now is None else now
     try:
         p = _docker(["ps", "-a", "--filter", "label=agentbox.run",
-                     "--format", '{{.ID}} {{.Label "agentbox.expires"}}'], timeout=30)
+                     "--format", '{{.ID}} {{.Label "agentbox.expires"}}'], timeout=SWEEP_SECONDS)
     except (SandboxError, subprocess.TimeoutExpired):
         return []
     expired = []
@@ -74,7 +80,7 @@ def sweep_expired(now: float | None = None) -> list[str]:
             continue  # no or bad label: not ours to judge
     if expired:
         try:
-            _docker(["rm", "-f", *expired], timeout=60)
+            _docker(["rm", "-f", *expired], timeout=SWEEP_SECONDS)
         except (SandboxError, subprocess.TimeoutExpired):
             pass
     return expired
@@ -120,9 +126,15 @@ class DockerSandbox(Sandbox):
             self.image, "sleep", str(self.lifetime),
         ]
 
-    def start(self) -> None:
+    def start(self, timeout: float = MAX_START_SECONDS) -> None:
+        """Start the container. `timeout` is the run's time left: starting
+        counts against max_seconds like everything else."""
         self._attempted = True
-        p = _docker(self.run_args(), timeout=60)
+        limit = max(0.1, min(timeout, MAX_START_SECONDS))
+        try:
+            p = _docker(self.run_args(), timeout=limit)
+        except subprocess.TimeoutExpired as e:
+            raise SandboxTimeout(f"container did not start within {limit:.1f}s") from e
         if p.returncode != 0:
             raise SandboxError(f"could not start container: {p.stderr.decode(errors='replace').strip()[:500]}")
         self._started = True
@@ -144,20 +156,25 @@ class DockerSandbox(Sandbox):
         except ValueError as e:
             raise SandboxError("sandbox returned malformed output") from e
 
-    def stop(self) -> bool:
-        """Remove the container and confirm it is gone (two attempts).
-        Also runs after a failed start(): docker may have created it anyway."""
+    def stop(self, timeout: float = STOP_SECONDS) -> bool:
+        """Remove the container and confirm it is gone (two attempts, at most
+        `timeout` seconds in all). Also runs after a failed start(): docker
+        may have created the container anyway."""
         self._started = False
         if not self._attempted:
             return True
+        deadline = time.monotonic() + timeout
+        left = lambda: max(0.5, deadline - time.monotonic())  # noqa: E731
         for _ in range(2):
             try:
-                _docker(["rm", "-f", self.name], timeout=30)
+                _docker(["rm", "-f", self.name], timeout=left())
             except (SandboxError, subprocess.TimeoutExpired):
                 pass
-            if not container_exists(self.name):
+            if not container_exists(self.name, timeout=left()):
                 self._attempted = False
                 return True
+            if time.monotonic() >= deadline:
+                break
         return False  # still there; it will still remove itself at expires_at
 
     def describe(self) -> dict:

@@ -135,7 +135,22 @@ class DockerSandboxTests(unittest.TestCase):
                        policy(seconds=4))
         elapsed = time.monotonic() - start
         self.assertEqual(t["status"], "budget_exceeded")
-        self.assertLess(elapsed, 4 + 5, "run went more than 5s past max_seconds")
+        # whole run, including container start and removal
+        self.assertLess(elapsed, 4 + 2.5, f"run took {elapsed:.2f}s for max_seconds 4")
+        self.assertEqual(len(steps_of(t, "tool_call")), 1)  # the `ls` never started
+        self.assertTrue(steps_of(t, "sandbox_stop")[0]["removed"])
+
+    def test_per_command_timeout_kills_only_that_command(self):
+        p = policy(seconds=30)
+        p["tools"]["shell"]["timeout_seconds"] = 1
+        start = time.monotonic()
+        t = self.h.run([py("import time; time.sleep(60)"), call("shell", command="ls")], p)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(t["status"], "completed")  # the run went on
+        killed, ls = steps_of(t, "tool_result")
+        self.assertTrue(killed["error"])
+        self.assertIn("killed after 1.0s", killed["result"])
+        self.assertFalse(ls["error"])
 
     def test_three_agents_at_once_are_isolated(self):
         results = {}

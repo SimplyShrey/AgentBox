@@ -191,11 +191,15 @@ def run_task(task_path, policy_path, out_path, approval_mode="ask",
                                   lifetime_seconds=budget.remaining() + CONTAINER_LIFETIME_MARGIN)
         trace.add("run_start", task=task.task, workspace_files=files,
                   policy_warnings=list(policy.warnings), sandbox=sandbox.describe())
-        sandbox.start()
+        sandbox.start(timeout=budget.remaining())  # starting counts against max_seconds
         trace.add("sandbox_start", **sandbox.describe())
         run = AgentRun(ScriptedModel(task.script), policy, sandbox,
                        approver or make_approver(approval_mode), trace, budget)
         status, reason = run.loop()
+    except SandboxTimeout as e:  # the container did not start in the time left
+        status, reason = BUDGET_EXCEEDED, f"max_seconds used up while starting the sandbox: {e}"
+        trace.add("budget_exceeded", budget="max_seconds", reason=reason,
+                  used=budget.snapshot() if budget else None)
     except (PolicyError, TaskError, SandboxError) as e:
         status, reason = ERROR, str(e)
         trace.add("error", error=f"{type(e).__name__}: {e}")

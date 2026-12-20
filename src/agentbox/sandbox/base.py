@@ -21,7 +21,9 @@ class SandboxTimeout(SandboxError):
 
 class Sandbox(ABC):
     @abstractmethod
-    def start(self) -> None: ...
+    def start(self, timeout: float) -> None:
+        """Create the sandbox within `timeout` seconds (the run's time left),
+        or raise SandboxTimeout."""
 
     @abstractmethod
     def request(self, op: dict, timeout: float) -> dict: ...

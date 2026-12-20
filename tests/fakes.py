@@ -17,19 +17,27 @@ class ApproveAllForTests(Approver):
 class FakeSandbox(Sandbox):
     """In-memory sandbox: records every operation it receives.
 
-    exec_delay  simulates a slow command (raises SandboxTimeout if it is
-                longer than the time the call was given)
-    fail_with   an exception to raise from every request
+    exec_delay   simulates a slow command (raises SandboxTimeout if it is
+                 longer than the time the call was given)
+    start_delay  simulates a slow container start, the same way
+    fail_with    an exception to raise from every request
     """
 
-    def __init__(self, exec_delay=0.0, fail_with=None):
+    def __init__(self, exec_delay=0.0, fail_with=None, start_delay=0.0):
         self.files = {}
         self.ops = []
         self.exec_delay = exec_delay
+        self.start_delay = start_delay
         self.fail_with = fail_with
         self.started = self.stopped = False
+        self.start_timeout = None
 
-    def start(self):
+    def start(self, timeout=60.0):
+        self.start_timeout = timeout
+        if self.start_delay > timeout:
+            time.sleep(timeout)
+            raise SandboxTimeout(f"container did not start within {timeout:.1f}s")
+        time.sleep(self.start_delay)
         self.started = True
 
     def stop(self):

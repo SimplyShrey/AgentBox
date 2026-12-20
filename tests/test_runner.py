@@ -190,6 +190,23 @@ class TraceCompleteness(unittest.TestCase):
         self.assertEqual([s["budget"] for s in over], ["max_seconds"])
         self.assertIn("seconds", over[0]["used"])
 
+    def test_container_start_gets_only_the_time_left(self):
+        fake = FakeSandbox()
+        self.h.run([{"text": "x"}], policy(seconds=7), sandbox=fake)
+        self.assertLessEqual(fake.start_timeout, 7)
+        self.assertGreater(fake.start_timeout, 5)
+
+    def test_slow_container_start_is_a_budget_stop(self):
+        fake = FakeSandbox(start_delay=10)
+        start = time.monotonic()
+        t = self.h.run([call("shell", command="ls")], policy(seconds=1), sandbox=fake)
+        self.assertLess(time.monotonic() - start, 3)
+        self.assertEqual(t["status"], "budget_exceeded")
+        self.assertEqual(steps_of(t, "budget_exceeded")[0]["budget"], "max_seconds")
+        self.assertEqual(steps_of(t, "tool_call"), [])
+        self.assertTrue(fake.stopped)  # cleanup still runs
+        self.assertEqual(t["steps"][-2]["type"], "sandbox_stop")
+
     def test_container_lifetime_is_time_left_plus_margin(self):
         seen = {}
 
