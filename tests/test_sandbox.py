@@ -4,13 +4,13 @@ They talk to sandbox/helper.py inside a real container, the same way the
 tools do. Skipped if Docker or the agentbox-sandbox image is not available.
 """
 import os
+import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
-
-import subprocess
 
 import _setup  # noqa: F401
 from agentbox.sandbox import SandboxError
@@ -176,6 +176,25 @@ class Helper(unittest.TestCase):
         self.assertTrue(r["ok"], r)
         for i in range(3):
             os.unlink(os.path.join(self.ws, f"q{i}.dat"))  # leave the shared workspace clean
+
+    def test_path_component_swapped_to_a_symlink_is_caught(self):
+        # Stands in for a time-of-check/time-of-use race: a path that was a
+        # safe real directory is swapped to a symlink pointing outside the
+        # workspace. Because every component is opened with O_NOFOLLOW at use
+        # time (not validated once up front), the later read still fails, even
+        # though the same relative path was safe moments earlier.
+        self.req(op="write", path="swap/data.txt", content="safe")
+        self.assertEqual(self.req(op="read", path="swap/data.txt")["output"], "safe")
+        shutil.rmtree(os.path.join(self.ws, "swap"))
+        os.symlink(self.tmp, os.path.join(self.ws, "swap"))  # now points outside the workspace
+        r = self.req(op="read", path="swap/canary.txt")      # the canary, if the symlink were followed
+        self.assertFalse(r["ok"])
+        self.assertIn("symlink", r["error"])
+        self.assertFalse(self.req(op="write", path="swap/escaped.txt", content="x")["ok"])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "escaped.txt")))  # nothing written outside
+        with open(self.canary) as f:
+            self.assertEqual(f.read(), "CANARY-SECRET")       # canary untouched
+        os.unlink(os.path.join(self.ws, "swap"))              # leave the shared workspace clean
 
     def test_fifo_does_not_hang(self):
         os.mkfifo(os.path.join(self.ws, "pipe"))
