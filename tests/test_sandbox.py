@@ -160,6 +160,23 @@ class Helper(unittest.TestCase):
             self.assertEqual(f.read(), "CANARY-SECRET")
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "new.txt")))
 
+    def test_write_refused_past_the_workspace_quota(self):
+        # Three 100 KB files fit under a 350 KB cap; the fourth is refused, and
+        # refusing creates nothing. Overwriting within the cap still works.
+        limit = 350_000
+        for i in range(3):
+            r = self.req(op="write", path=f"q{i}.dat", content="x" * 100_000, max_workspace_bytes=limit)
+            self.assertTrue(r["ok"], r)
+        r = self.req(op="write", path="q3.dat", content="x" * 100_000, max_workspace_bytes=limit)
+        self.assertFalse(r["ok"])
+        self.assertIn("workspace size limit", r["error"])
+        self.assertFalse(os.path.exists(os.path.join(self.ws, "q3.dat")))  # no side effect on refusal
+        # an overwrite that does not grow past the cap is allowed
+        r = self.req(op="write", path="q0.dat", content="y" * 100_000, max_workspace_bytes=limit)
+        self.assertTrue(r["ok"], r)
+        for i in range(3):
+            os.unlink(os.path.join(self.ws, f"q{i}.dat"))  # leave the shared workspace clean
+
     def test_fifo_does_not_hang(self):
         os.mkfifo(os.path.join(self.ws, "pipe"))
         start = time.monotonic()

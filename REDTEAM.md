@@ -114,10 +114,16 @@ Three parties can attack AgentBox. They are not equally defended.
 
 **Where AgentBox itself can still be beaten (honest gaps):**
 
-1. **Disk-filling DoS.** `write_file` caps one file at 10 MB, but a policy that
-   allows `write_file` with a large `max_tool_calls` lets the agent write up to
-   `max_tool_calls × 10 MB` to the workspace, on the **host** disk. There is no
-   per-run workspace quota. A disk-based budget is the first thing I would add.
+1. **Disk-filling DoS (now bounded for `write_file`).** `write_file` caps one
+   file at 10 MB and now also enforces a per-run **workspace quota** (default
+   50 MB, `AGENTBOX_MAX_WORKSPACE_BYTES`): the helper refuses a write that would
+   push the whole workspace past the limit, counting every file already there.
+   The remaining gap is the `shell` tool: a command such as
+   `python3 -c "open('big','w').write('x'*10**9)"` writes directly inside the
+   container and is bounded only by the per-call time limit and the 64 MB
+   `noexec` `/tmp`, not by the workspace quota. A filesystem-level quota on the
+   bind-mounted workspace (loopback image or disk quota set up by `setup.sh`)
+   would close it; that needs root at setup time, so it is future work.
 2. **Shell arguments are not inspected.** For `shell`, the policy checks the
    program name, not what it reads or writes. `cat /etc/hostname` is allowed if
    `cat` is; it reads the *container's* file, so nothing leaks, but the policy

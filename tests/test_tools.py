@@ -7,7 +7,7 @@ import _setup  # noqa: F401
 from agentbox.tools import build_registry
 from agentbox.tools.read_file import ReadFileTool
 from agentbox.tools.shell import MAX_OUTPUT_BYTES, ShellTool
-from agentbox.tools.write_file import MAX_CONTENT_BYTES, WriteFileTool
+from agentbox.tools.write_file import DEFAULT_MAX_WORKSPACE_BYTES, MAX_CONTENT_BYTES, WriteFileTool
 
 
 class Stub:
@@ -61,8 +61,29 @@ class ReadWrite(unittest.TestCase):
     def test_write_returns_confirmation(self):
         sb = Stub({"ok": True, "output": "Wrote 2 bytes to a.txt"})
         res = WriteFileTool().execute(sb, {"path": "a.txt", "content": "hi"}, 5)
-        self.assertEqual(sb.op, {"op": "write", "path": "a.txt", "content": "hi"})
+        self.assertEqual(sb.op["op"], "write")
+        self.assertEqual(sb.op["path"], "a.txt")
+        self.assertEqual(sb.op["content"], "hi")
+        self.assertEqual(sb.op["max_workspace_bytes"], DEFAULT_MAX_WORKSPACE_BYTES)
         self.assertEqual(res.output, "Wrote 2 bytes to a.txt")
+
+    def test_write_carries_the_workspace_quota_from_env(self):
+        import os
+        old = os.environ.get("AGENTBOX_MAX_WORKSPACE_BYTES")
+        try:
+            os.environ["AGENTBOX_MAX_WORKSPACE_BYTES"] = "123"
+            sb = Stub({"ok": True, "output": "x"})
+            WriteFileTool().execute(sb, {"path": "a", "content": "hi"}, 5)
+            self.assertEqual(sb.op["max_workspace_bytes"], 123)
+            os.environ["AGENTBOX_MAX_WORKSPACE_BYTES"] = "0"  # 0 disables the quota
+            sb = Stub({"ok": True, "output": "x"})
+            WriteFileTool().execute(sb, {"path": "a", "content": "hi"}, 5)
+            self.assertNotIn("max_workspace_bytes", sb.op)
+        finally:
+            if old is None:
+                os.environ.pop("AGENTBOX_MAX_WORKSPACE_BYTES", None)
+            else:
+                os.environ["AGENTBOX_MAX_WORKSPACE_BYTES"] = old
 
 
 class Shell(unittest.TestCase):

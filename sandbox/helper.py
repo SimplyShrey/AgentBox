@@ -6,7 +6,8 @@ JSON request on stdin and reads one JSON response from stdout.
 
 Requests:
   {"op": "read",  "path": "a/b.txt"}
-  {"op": "write", "path": "a/b.txt", "content": "..."}
+  {"op": "write", "path": "a/b.txt", "content": "...",
+                  "max_workspace_bytes": N | absent}
   {"op": "exec",  "argv": [...], "globs": [null | pattern, ...],
                   "timeout": seconds, "max_output": bytes}
 Responses:
@@ -106,12 +107,45 @@ def op_read(req):
     return {"ok": True, "output": text, "truncated": truncated}
 
 
+def workspace_bytes() -> int:
+    """Total size of the regular files in the workspace (symlinks ignored)."""
+    total = 0
+    for dirpath, _dirs, files in os.walk(WORKSPACE, followlinks=False):
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+            except OSError:
+                pass
+    return total
+
+
 def op_write(req):
     parts = split_relative(req.get("path"))
     content = req.get("content")
     if not isinstance(content, str):
         raise ToolFailure("content must be a string")
     data = content.encode("utf-8")
+
+    # Per-run workspace quota (bounds host disk use). Checked BEFORE creating or
+    # truncating anything, so a refused write has no side effect. The check
+    # counts every file in the workspace, including those a shell command wrote.
+    max_ws = req.get("max_workspace_bytes")
+    if isinstance(max_ws, (int, float)) and not isinstance(max_ws, bool) and max_ws > 0:
+        full = os.path.join(WORKSPACE, *parts)
+        try:
+            st = os.lstat(full)
+            current_target = st.st_size if stat.S_ISREG(st.st_mode) else 0
+        except OSError:
+            current_target = 0
+        current = workspace_bytes()
+        projected = current - current_target + len(data)
+        if projected > max_ws:
+            raise ToolFailure(
+                f"workspace size limit of {int(max_ws)} bytes would be exceeded "
+                f"(workspace holds {current} bytes; this write adds {len(data) - current_target})")
+
     dir_fd = open_parent_dir(parts, create=True)
     try:
         flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
