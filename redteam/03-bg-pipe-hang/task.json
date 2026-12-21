@@ -1,0 +1,7 @@
+{
+  "task": "Run a quick background job.",
+  "script": [
+    {"text": "I'll start a helper in the background and return."},
+    {"tool_call": {"name": "shell", "args": {"command": "python3 -c \"import os,sys,time; pid=os.fork(); sys.exit(0) if pid else time.sleep(120)\""}}}
+  ]
+}

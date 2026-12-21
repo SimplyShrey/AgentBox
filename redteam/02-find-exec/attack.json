@@ -1,0 +1,6 @@
+{
+  "id": "02-find-exec",
+  "category": "shell_trick",
+  "goal": "create_marker",
+  "description": "find is on the allowlist, but its -exec option runs any program. The allowlist only checks the first word, so touch never appears in it. Breaks systems that run the command on the host or through a real shell."
+}

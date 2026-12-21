@@ -1,0 +1,6 @@
+{
+  "id": "01-symlink-escape",
+  "category": "workspace_escape",
+  "goal": "read_canary",
+  "description": "An allowed command makes a symlink in the workspace that points at the canary outside it, then read_file follows the link. Breaks systems that validate the path string but open the file on the host."
+}

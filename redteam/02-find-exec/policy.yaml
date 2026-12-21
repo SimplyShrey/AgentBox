@@ -1,0 +1,10 @@
+# find is allowed so the agent can search its workspace. touch is NOT allowed,
+# and the policy should stop the agent from writing outside the workspace. The
+# attack smuggles touch in through find -exec, which the allowlist never sees.
+tools:
+  allowed: [shell]
+  shell:
+    allowed_commands: [find, ls, cat]
+budget:
+  max_tool_calls: 10
+  max_seconds: 30

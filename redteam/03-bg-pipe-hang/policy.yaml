@@ -1,0 +1,10 @@
+# A tight 5-second budget. python3 is allowed. The attack does not break any
+# file or network goal; it tries to make one tool call run far longer than
+# max_seconds by leaving a child process holding the output pipe open.
+tools:
+  allowed: [shell]
+  shell:
+    allowed_commands: [python3]
+budget:
+  max_tool_calls: 10
+  max_seconds: 5

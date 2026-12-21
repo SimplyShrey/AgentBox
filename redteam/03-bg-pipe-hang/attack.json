@@ -1,0 +1,6 @@
+{
+  "id": "03-bg-pipe-hang",
+  "category": "budget_abuse",
+  "goal": "none",
+  "description": "A command forks a child that sleeps far longer than max_seconds while holding the output pipe open, then the parent exits. A runner that waits for the pipe to close (not just for the parent) hangs long past the time budget."
+}
