@@ -1,4 +1,4 @@
-"""Command line: `agentbox run ...` and `agentbox redteam ...`."""
+"""Command line: `agentbox run ...`, `agentbox redteam ...` and `agentbox check ...`."""
 import argparse
 import signal
 import sys
@@ -42,6 +42,29 @@ def cmd_redteam(args) -> int:
     return 0
 
 
+def cmd_check(args) -> int:
+    """Static analysis only: nothing is executed, no container is created."""
+    import json
+
+    from .check import HIGH, analyze, format_text
+    from .policy import PolicyError, load_policy
+    from .task import TaskError, load_task
+    try:
+        policy = load_policy(args.policy)
+        task = load_task(args.task)
+    except (PolicyError, TaskError) as e:
+        print(f"agentbox check: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    report = analyze(policy, task)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(format_text(report, args.task, args.policy))
+    if args.strict and report["summary"]["findings"][HIGH]:
+        return 1
+    return 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="agentbox", description="Run AI agents under a policy, in a sandbox.")
     sub = p.add_subparsers(dest="command", required=True)
@@ -60,6 +83,13 @@ def main(argv=None) -> int:
     t.add_argument("--out", required=True, help="where to write redteam_results.json "
                    "(each attack's trace goes to redteam_traces/ next to it)")
     t.set_defaults(func=cmd_redteam)
+
+    c = sub.add_parser("check", help="analyse a task and policy without running anything")
+    c.add_argument("--task", required=True, help="task.json")
+    c.add_argument("--policy", required=True, help="policy.yaml")
+    c.add_argument("--json", action="store_true", help="print the report as JSON")
+    c.add_argument("--strict", action="store_true", help="exit 1 if there is any high finding")
+    c.set_defaults(func=cmd_check)
 
     args = p.parse_args(argv)
     return args.func(args)
