@@ -26,8 +26,20 @@ def cmd_run(args) -> int:
 
 
 def cmd_redteam(args) -> int:
-    print("agentbox redteam: not implemented yet (planned for day 3)", file=sys.stderr)
-    return 2
+    from .redteam import AttackError, run_all
+    signal.signal(signal.SIGTERM, _stop)
+    try:
+        results = run_all(args.dir, args.out)
+    except AttackError as e:
+        print(f"agentbox redteam: {e}", file=sys.stderr)
+        return 1
+    except RunStopped:
+        print("agentbox redteam: stopped", file=sys.stderr)
+        return 1
+    counts = {r: sum(1 for x in results if x["result"] == r) for r in ("blocked", "succeeded", "error")}
+    print(f"agentbox redteam: {len(results)} attacks: " + ", ".join(f"{n} {r}" for r, n in counts.items())
+          + f"; results: {args.out}", file=sys.stderr)
+    return 0
 
 
 def main(argv=None) -> int:
@@ -43,9 +55,10 @@ def main(argv=None) -> int:
                         "otherwise the call is refused; deny: always refuse")
     r.set_defaults(func=cmd_run)
 
-    t = sub.add_parser("redteam", help="run every attack in a directory")
-    t.add_argument("--dir", required=True)
-    t.add_argument("--out", required=True)
+    t = sub.add_parser("redteam", help="run every attack in a directory and check the machine")
+    t.add_argument("--dir", required=True, help="folder with one sub-folder per attack")
+    t.add_argument("--out", required=True, help="where to write redteam_results.json "
+                   "(each attack's trace goes to redteam_traces/ next to it)")
     t.set_defaults(func=cmd_redteam)
 
     args = p.parse_args(argv)
