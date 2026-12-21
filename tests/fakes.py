@@ -20,14 +20,17 @@ class FakeSandbox(Sandbox):
     exec_delay   simulates a slow command (raises SandboxTimeout if it is
                  longer than the time the call was given)
     start_delay  simulates a slow container start, the same way
+    exec_output  fixed stdout for every exec (e.g. hostile bytes), instead
+                 of the default echo
     fail_with    an exception to raise from every request
     """
 
-    def __init__(self, exec_delay=0.0, fail_with=None, start_delay=0.0):
+    def __init__(self, exec_delay=0.0, fail_with=None, start_delay=0.0, exec_output=None):
         self.files = {}
         self.ops = []
         self.exec_delay = exec_delay
         self.start_delay = start_delay
+        self.exec_output = exec_output
         self.fail_with = fail_with
         self.started = self.stopped = False
         self.start_timeout = None
@@ -60,6 +63,7 @@ class FakeSandbox(Sandbox):
                 time.sleep(timeout)
                 raise SandboxTimeout(f"operation did not finish within {timeout:.1f}s")
             time.sleep(self.exec_delay)
-            return {"ok": True, "output": "ran: " + " ".join(op["argv"]), "exit_code": 0,
+            output = self.exec_output if self.exec_output is not None else "ran: " + " ".join(op["argv"])
+            return {"ok": True, "output": output, "exit_code": 0,
                     "timed_out": False, "truncated": False}
         return {"ok": False, "error": "bad op"}
