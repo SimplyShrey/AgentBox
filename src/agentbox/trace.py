@@ -1,7 +1,15 @@
 """The trace: an ordered record of every step of a run.
 
 Step types (required by the spec): llm, tool_call, policy_decision, tool_result.
-Extra types we add: run_start, approval, model_error, error, run_end.
+Extra types we add, in the order they can appear:
+  run_start        task, seeded files, policy warnings, sandbox settings
+  sandbox_start    the container is running (its isolation settings)
+  approval         a human's answer for a call in tools.require_approval
+  model_error      a script turn that is neither text nor a tool call
+  budget_exceeded  max_tool_calls or max_seconds was used up (says which)
+  error            the run could not start or failed (bad policy, docker, ...)
+  sandbox_stop     the container was removed (removed: true/false)
+  run_end          final status and reason; always the last step
 
 Every tool_call / policy_decision / approval / tool_result carries the same
 `call_id`, and every policy_decision names the `rule` that decided it, so a
