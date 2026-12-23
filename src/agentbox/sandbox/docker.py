@@ -54,9 +54,15 @@ def _docker(args, timeout, input_bytes=None):
 
 
 def _not_found(p) -> bool:
-    """Did docker say the object does not exist (as opposed to failing)?"""
+    """Did the daemon say the object does not exist (as opposed to docker
+    failing)? Only the daemon's own answer counts: "No such container: x",
+    "No such image: x", "No such object: x". A connection error never does,
+    even though Docker 29 words a missing socket as "connect: no such file
+    or directory"."""
     err = p.stderr.decode(errors="replace").lower()
-    return "no such" in err or "not found" in err
+    if "connect" in err or "daemon running" in err:
+        return False
+    return any(f"no such {kind}:" in err for kind in ("container", "image", "object"))
 
 
 def image_available(image=IMAGE, timeout: float = SWEEP_SECONDS) -> bool:

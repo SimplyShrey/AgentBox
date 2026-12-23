@@ -15,7 +15,7 @@ import unittest
 import _setup  # noqa: F401
 from agentbox.sandbox import SandboxError
 from agentbox.sandbox.docker import (IMAGE, REMOVED, UNVERIFIED, DockerSandbox, check_image,
-                                     container_exists, container_state, image_available,
+                                     _not_found, container_exists, container_state, image_available,
                                      sweep_expired)
 
 DOCKER = image_available()
@@ -51,6 +51,29 @@ class RunArgs(unittest.TestCase):
         self.assertEqual(args[-2:], ["sleep", "43"])  # never `sleep infinity`
         self.assertIn(f"agentbox.expires={sbx.expires_at:.0f}", args)
         self.assertAlmostEqual(sbx.expires_at, time.time() + 43, delta=2)
+
+
+class NotFoundWording(unittest.TestCase):
+    """Real stderr lines from Docker 28 (Desktop) and Docker 29 (plain
+    docker.io on Ubuntu 24.04): only the daemon's "No such ..." counts."""
+
+    def judge(self, err):
+        return _not_found(subprocess.CompletedProcess([], 1, b"", err.encode()))
+
+    def test_missing_objects(self):
+        for err in ("Error response from daemon: No such container: agentbox-x",
+                    "Error response from daemon: No such image: agentbox-sandbox:1",
+                    "Error: No such object: agentbox-x"):
+            self.assertTrue(self.judge(err), err)
+
+    def test_connection_errors_are_never_not_found(self):
+        for err in ("failed to connect to the docker API at unix:///x.sock; check if the path is "
+                    "correct and if the daemon is running: dial unix /x.sock: connect: no such "
+                    "file or directory",
+                    "Cannot connect to the Docker daemon at unix:///x.sock. Is the docker daemon running?",
+                    "permission denied while trying to connect to the Docker daemon socket",
+                    "some other failure"):
+            self.assertFalse(self.judge(err), err)
 
 
 @unittest.skipUnless(shutil.which("docker"), "docker CLI not installed")
