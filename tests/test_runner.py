@@ -28,6 +28,28 @@ class Spec(unittest.TestCase):
         self.assertEqual(len(fake.ops), 1)  # the call after the text still ran
         self.assertEqual(t["status"], "completed")
 
+    def test_every_model_turn_is_an_llm_step(self):
+        t = self.h.run([{"text": "hi"}, call("shell", command="ls"), {"text": "bye"}],
+                       policy(), sandbox=FakeSandbox())
+        llm = steps_of(t, "llm")
+        self.assertEqual([s["turn"] for s in llm], [1, 2, 3])
+        self.assertEqual(llm[1]["tool_call"], {"name": "shell", "args": {"command": "ls"}})
+        types = [s["type"] for s in t["steps"]]
+        i = types.index("tool_call")
+        self.assertEqual(types[i - 1], "llm")  # the model output comes before the call
+
+    def test_cleanup_state_is_recorded_and_problems_reported(self):
+        for state, removed in (("removed", True), ("still_exists", False), ("unverified", False)):
+            t = self.h.run([{"text": "x"}], policy(), sandbox=FakeSandbox(stop_result=state))
+            stop = steps_of(t, "sandbox_stop")[0]
+            self.assertEqual((stop["cleanup"], stop["removed"]), (state, removed))
+            errors = [s["error"] for s in steps_of(t, "error")]
+            if removed:
+                self.assertEqual(errors, [])
+            else:
+                self.assertIn(state.replace("_", " "), errors[0])
+            self.assertEqual(t["status"], "completed")  # the agent's work did complete
+
     def test_trace_has_required_step_fields(self):
         t = self.h.run([call("read_file", path="notes.txt")], policy(),
                        files={"notes.txt": "hello"}, sandbox=FakeSandbox())
@@ -128,7 +150,8 @@ class Spec(unittest.TestCase):
         fake = FakeSandbox(fail_with=RunStopped())
         t = self.h.run([call("shell", command="ls"), {"text": "must not run"}], policy(), sandbox=fake)
         self.assertEqual(t["status"], "stopped")
-        self.assertEqual(steps_of(t, "llm"), [])
+        # only the interrupted tool-call turn was recorded; the text after it never ran
+        self.assertEqual([s.get("output") for s in steps_of(t, "llm")], [None])
         self.assertTrue(fake.stopped)
         result = steps_of(t, "tool_result")[0]  # the interrupted call is still closed
         self.assertTrue(result["error"])
@@ -210,13 +233,31 @@ class TraceCompleteness(unittest.TestCase):
     def test_container_lifetime_is_time_left_plus_margin(self):
         seen = {}
 
-        def factory(run_id, workspace, lifetime_seconds):
+        def factory(run_id, workspace, lifetime_seconds, time_left):
             seen["lifetime"] = lifetime_seconds
+            seen["time_left"] = time_left()
             return FakeSandbox()
 
         self.h.run([{"text": "x"}], policy(seconds=20), sandbox=factory)
         self.assertGreater(seen["lifetime"], 20 + 30 - 2)
         self.assertLessEqual(seen["lifetime"], 20 + 30)
+        # housekeeping before the run is given the run's own time left
+        self.assertGreater(seen["time_left"], 18)
+        self.assertLessEqual(seen["time_left"], 20)
+
+    def test_slow_docker_before_start_uses_the_budget(self):
+        # a Docker that hangs during housekeeping ends the run as
+        # budget_exceeded within max_seconds, instead of overrunning it
+        from agentbox.sandbox import SandboxTimeout
+
+        def factory(run_id, workspace, lifetime_seconds, time_left):
+            time.sleep(time_left())
+            raise SandboxTimeout("docker did not answer")
+
+        start = time.monotonic()
+        t = self.h.run([call("shell", command="ls")], policy(seconds=1), sandbox=factory)
+        self.assertEqual(t["status"], "budget_exceeded")
+        self.assertLess(time.monotonic() - start, 2)
 
     def test_sandbox_start_and_stop_recorded(self):
         t = self.h.run([call("shell", command="ls")], policy(), sandbox=FakeSandbox())

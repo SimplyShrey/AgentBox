@@ -166,6 +166,55 @@ def op_write(req):
 
 
 # ---------------------------------------------------------------- exec
+def _proc_table():
+    """{pid: (ppid, start_time, comm)} for every process in the container."""
+    table = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as f:
+                data = f.read().decode(errors="replace")
+        except OSError:
+            continue  # it just exited
+        comm = data[data.find("(") + 1:data.rfind(")")]
+        rest = data[data.rfind(")") + 1:].split()
+        # after the ")": state ppid ... ; start_time is field 22 of the line
+        table[int(name)] = (int(rest[1]), int(rest[19]), comm)
+    return table
+
+
+def kill_stragglers():
+    """Kill every process left in the container by earlier commands.
+
+    killpg() only reaches the command's own process group; a process that
+    calls setsid() leaves it. So after each command, kill everything except:
+    PID 1, the container's main `sleep` (it IS the container's lifetime) and
+    this helper. Under --init, PID 1 is docker-init and the main sleep is its
+    oldest child; without it, PID 1 is the sleep itself. Orphans are
+    re-parented to PID 1 too, but they always start later than the main sleep.
+    Calls never overlap (the runner sends one request at a time), so nothing
+    else here belongs to anyone else. Returns how many processes were killed."""
+    killed = 0
+    for _ in range(3):  # a process may fork while we kill: a few rounds
+        table = _proc_table()
+        keep = {1, os.getpid()}
+        if table.get(1, (0, 0, ""))[2] in ("docker-init", "tini"):
+            children = [p for p, (pp, _, _) in table.items() if pp == 1]
+            if children:
+                keep.add(min(children, key=lambda p: table[p][1]))
+        targets = [p for p in table if p not in keep]
+        if not targets:
+            break
+        for pid in targets:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed += 1
+            except (ProcessLookupError, PermissionError):
+                pass
+    return killed
+
+
 def op_exec(req):
     argv = req.get("argv")
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
@@ -225,6 +274,9 @@ def op_exec(req):
     except (ProcessLookupError, PermissionError):
         pass
     proc.wait()
+    # ...and anything that escaped the group with setsid(), which could
+    # otherwise keep running, or keep our output pipe open, until the run ends.
+    kill_stragglers()
     t.join(timeout=1.0)
 
     output = bytes(buf).decode("utf-8", errors="replace")

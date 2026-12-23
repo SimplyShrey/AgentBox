@@ -22,6 +22,9 @@ def cmd_run(args) -> int:
     print(f"agentbox: {data['status']} ({data['reason']}); {len(data['steps'])} steps, "
           f"{used.get('tool_calls', 0)} tool calls, {used.get('seconds', 0)}s; trace: {args.out}",
           file=sys.stderr)
+    if data.get("cleanup") not in (None, "removed"):
+        print(f"agentbox: warning: container cleanup {data['cleanup'].replace('_', ' ')}; "
+              "it removes itself when its lifetime ends", file=sys.stderr)
     return 1 if data["status"] == ERROR else 0
 
 

@@ -14,7 +14,9 @@ import unittest
 
 import _setup  # noqa: F401
 from agentbox.sandbox import SandboxError
-from agentbox.sandbox.docker import IMAGE, DockerSandbox, container_exists, image_available, sweep_expired
+from agentbox.sandbox.docker import (IMAGE, REMOVED, UNVERIFIED, DockerSandbox, check_image,
+                                     container_exists, container_state, image_available,
+                                     sweep_expired)
 
 DOCKER = image_available()
 
@@ -51,8 +53,52 @@ class RunArgs(unittest.TestCase):
         self.assertAlmostEqual(sbx.expires_at, time.time() + 43, delta=2)
 
 
+@unittest.skipUnless(shutil.which("docker"), "docker CLI not installed")
+class DockerUnreachable(unittest.TestCase):
+    """A Docker that does not answer must never look like a clean result.
+    Points the docker CLI at a socket nobody listens on (no daemon needed)."""
+
+    def setUp(self):
+        self.old = os.environ.get("DOCKER_HOST")
+        self.tmp = tempfile.mkdtemp(prefix="agentbox-nodocker-")
+        os.environ["DOCKER_HOST"] = f"unix://{self.tmp}/nobody.sock"
+
+    def tearDown(self):
+        if self.old is None:
+            os.environ.pop("DOCKER_HOST", None)
+        else:
+            os.environ["DOCKER_HOST"] = self.old
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_unknown_state_is_unverified_not_removed(self):
+        self.assertEqual(container_state("agentbox-anything"), UNVERIFIED)
+        self.assertTrue(container_exists("agentbox-anything"))  # unknown counts as still there
+
+    def test_stop_reports_unverified(self):
+        sbx = DockerSandbox("unreach", self.tmp)
+        sbx._attempted = True  # as if start() had been tried
+        self.assertEqual(sbx.stop(timeout=3), UNVERIFIED)
+
+    def test_image_check_says_docker_failed_not_image_missing(self):
+        with self.assertRaises(SandboxError) as cm:
+            check_image(timeout=3)
+        self.assertNotIn("not found", str(cm.exception))
+        self.assertIn("docker failed", str(cm.exception))
+
+    def test_sweep_stays_within_its_time(self):
+        start = time.monotonic()
+        self.assertEqual(sweep_expired(timeout=2), [])
+        self.assertEqual(sweep_expired(timeout=0.1), [])  # no time: skipped
+        self.assertLess(time.monotonic() - start, 3)
+
+
 @unittest.skipUnless(DOCKER, "docker or agentbox-sandbox image not available")
 class Cleanup(unittest.TestCase):
+    def test_missing_image_is_reported_as_missing(self):
+        with self.assertRaises(SandboxError) as cm:
+            check_image("agentbox-no-such-image:0")
+        self.assertIn("not found", str(cm.exception))
+
     def setUp(self):
         self.ws = tempfile.mkdtemp(prefix="agentbox-cleanup-")
         self.extra = []
@@ -68,9 +114,9 @@ class Cleanup(unittest.TestCase):
         sbx = self.sandbox()
         sbx.start()
         self.assertTrue(container_exists(sbx.name))
-        self.assertTrue(sbx.stop())
+        self.assertEqual(sbx.stop(), REMOVED)
         self.assertFalse(container_exists(sbx.name))
-        self.assertTrue(sbx.stop())  # stopping twice is fine
+        self.assertEqual(sbx.stop(), REMOVED)  # stopping twice is fine
 
     def test_container_removes_itself_if_nobody_stops_it(self):
         # what happens when the controller is SIGKILLed: stop() never runs
@@ -89,7 +135,7 @@ class Cleanup(unittest.TestCase):
         self.extra.append(sbx.name)
         with self.assertRaises(SandboxError):
             sbx.start()
-        self.assertTrue(sbx.stop())
+        self.assertEqual(sbx.stop(), REMOVED)
         self.assertFalse(container_exists(sbx.name))
 
     def test_sweep_removes_only_expired_containers(self):
@@ -236,6 +282,29 @@ class Helper(unittest.TestCase):
         r = self.exec("python3", "-c",
                       "import os; print([open(f'/proc/{p}/cmdline').read() for p in os.listdir('/proc') if p.isdigit()])")
         self.assertNotIn("4242", r["output"])
+
+    def test_process_that_leaves_its_group_is_killed_too(self):
+        # setsid() puts the child in a new session, out of reach of killpg().
+        # It keeps appending to a file and holds the output pipe open.
+        beat = os.path.join(self.ws, "beat")
+        start = time.monotonic()
+        r = self.exec("python3", "-c",
+                      "import os, time\n"
+                      "if os.fork(): os._exit(0)\n"
+                      "os.setsid()\n"
+                      "for _ in range(600):\n"
+                      "    open('beat', 'a').write('x'); time.sleep(0.1)\n")
+        self.assertTrue(r["ok"], r)
+        self.assertLess(time.monotonic() - start, 5)  # the call did not hang on the pipe
+        time.sleep(0.5)
+        size = os.path.getsize(beat) if os.path.exists(beat) else 0
+        time.sleep(1.5)
+        after = os.path.getsize(beat) if os.path.exists(beat) else 0
+        self.assertEqual(after, size, "the escaped process is still running")
+        # and the container itself is still alive for the next call
+        self.assertEqual(self.exec("python3", "-c", "print('alive')")["output"].strip(), "alive")
+        if os.path.exists(beat):
+            os.unlink(beat)
 
     def test_output_is_capped(self):
         r = self.req(op="exec", argv=["python3", "-c", "print('x' * 500000)"], timeout=30, max_output=1000)

@@ -1,14 +1,19 @@
 """The trace: an ordered record of every step of a run.
 
 Step types (required by the spec): llm, tool_call, policy_decision, tool_result.
+  llm is every model output: `output` for a text turn, `tool_call` (name,
+  args) for a tool-call turn, which is then followed by its tool_call step.
 Extra types we add, in the order they can appear:
   run_start        task, seeded files, policy warnings, sandbox settings
   sandbox_start    the container is running (its isolation settings)
   approval         a human's answer for a call in tools.require_approval
   model_error      a script turn that is neither text nor a tool call
   budget_exceeded  max_tool_calls or max_seconds was used up (says which)
-  error            the run could not start or failed (bad policy, docker, ...)
-  sandbox_stop     the container was removed (removed: true/false)
+  error            the run could not start or failed (bad policy, docker, ...),
+                   or the container's removal could not be confirmed
+  sandbox_stop     cleanup: "removed" (Docker confirms it is gone),
+                   "still_exists" or "unverified" (Docker did not answer);
+                   removed: true only for "removed"
   run_end          final status and reason; always the last step
 
 Every tool_call / policy_decision / approval / tool_result carries the same

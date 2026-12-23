@@ -23,9 +23,12 @@ class FakeSandbox(Sandbox):
     exec_output  fixed stdout for every exec (e.g. hostile bytes), instead
                  of the default echo
     fail_with    an exception to raise from every request
+    stop_result  what stop() reports: "removed", "still_exists", "unverified"
     """
 
-    def __init__(self, exec_delay=0.0, fail_with=None, start_delay=0.0, exec_output=None):
+    def __init__(self, exec_delay=0.0, fail_with=None, start_delay=0.0, exec_output=None,
+                 stop_result="removed"):
+        self.stop_result = stop_result
         self.files = {}
         self.ops = []
         self.exec_delay = exec_delay
@@ -45,7 +48,7 @@ class FakeSandbox(Sandbox):
 
     def stop(self):
         self.stopped = True
-        return True
+        return self.stop_result
 
     def request(self, op, timeout):
         self.ops.append(op)

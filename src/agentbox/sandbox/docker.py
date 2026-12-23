@@ -31,11 +31,17 @@ HELPER = "/usr/local/lib/agentbox/helper.py"
 # helper can kill the command and report partial output first. Measured:
 # a docker exec costs ~0.4s, a timeout + kill + report ~0.5s on top.
 GRACE_SECONDS = 1.0
-# Time limits for housekeeping, so a slow or hung Docker cannot stretch a
-# run far past max_seconds. The container removes itself anyway (lifetime).
+# Upper limits for housekeeping. Before the run, every step is ALSO limited
+# by the run's time left (see the runner), so a slow Docker cannot stretch a
+# run past max_seconds. After the deadline only stop() runs, for at most
+# STOP_SECONDS: a run ends within max_seconds + STOP_SECONDS (graders allow
+# + 30). If stop() cannot finish, the container still removes itself.
 STOP_SECONDS = 10.0
 SWEEP_SECONDS = 5.0
 MAX_START_SECONDS = 60.0
+
+# Results of stop(): the trace records which one happened.
+REMOVED, STILL_EXISTS, UNVERIFIED = "removed", "still_exists", "unverified"
 
 
 def _docker(args, timeout, input_bytes=None):
@@ -47,27 +53,63 @@ def _docker(args, timeout, input_bytes=None):
         raise SandboxError("docker is not installed or not on PATH") from e
 
 
-def image_available(image=IMAGE) -> bool:
+def _not_found(p) -> bool:
+    """Did docker say the object does not exist (as opposed to failing)?"""
+    err = p.stderr.decode(errors="replace").lower()
+    return "no such" in err or "not found" in err
+
+
+def image_available(image=IMAGE, timeout: float = SWEEP_SECONDS) -> bool:
+    """True if the image exists. Docker missing or failing counts as False."""
     try:
-        return _docker(["image", "inspect", image], timeout=SWEEP_SECONDS).returncode == 0
+        return _docker(["image", "inspect", image], timeout=timeout).returncode == 0
     except (SandboxError, subprocess.TimeoutExpired):
         return False
 
 
-def container_exists(name: str, timeout: float = SWEEP_SECONDS) -> bool:
+def check_image(image=IMAGE, timeout: float = SWEEP_SECONDS) -> None:
+    """Raise a SandboxError that says what is actually wrong: the image is
+    missing, Docker is not answering, or Docker failed."""
     try:
-        return _docker(["container", "inspect", name], timeout=timeout).returncode == 0
+        p = _docker(["image", "inspect", image], timeout=max(0.1, timeout))
+    except subprocess.TimeoutExpired as e:
+        raise SandboxTimeout(f"docker did not answer within {timeout:.1f}s") from e
+    if p.returncode == 0:
+        return
+    if _not_found(p):
+        raise SandboxError(f"sandbox image {image!r} not found; run ./setup.sh first")
+    raise SandboxError(f"docker failed: {p.stderr.decode(errors='replace').strip()[:300]}")
+
+
+def container_state(name: str, timeout: float = SWEEP_SECONDS) -> str:
+    """REMOVED if docker says the container does not exist, STILL_EXISTS if it
+    does, UNVERIFIED if docker could not tell us (daemon down, timeout, ...)."""
+    try:
+        p = _docker(["container", "inspect", name], timeout=timeout)
     except (SandboxError, subprocess.TimeoutExpired):
-        return True  # cannot tell: assume it is still there
+        return UNVERIFIED
+    if p.returncode == 0:
+        return STILL_EXISTS
+    return REMOVED if _not_found(p) else UNVERIFIED
 
 
-def sweep_expired(now: float | None = None) -> list[str]:
-    """Remove AgentBox containers whose lifetime is over. Never touches a
-    container that is still within its lifetime (another run may own it)."""
+def container_exists(name: str, timeout: float = SWEEP_SECONDS) -> bool:
+    """True unless docker confirms the container is gone (unknown = exists)."""
+    return container_state(name, timeout) != REMOVED
+
+
+def sweep_expired(now: float | None = None, timeout: float = SWEEP_SECONDS) -> list[str]:
+    """Remove AgentBox containers whose lifetime is over, within `timeout`
+    seconds in all. Never touches a container that is still within its
+    lifetime (another run may own it). Best effort: on any trouble it gives
+    up, because those containers also remove themselves."""
     now = time.time() if now is None else now
+    deadline = time.monotonic() + timeout
+    if timeout < 0.2:
+        return []  # no time to spare in this run; a later run will sweep
     try:
         p = _docker(["ps", "-a", "--filter", "label=agentbox.run",
-                     "--format", '{{.ID}} {{.Label "agentbox.expires"}}'], timeout=SWEEP_SECONDS)
+                     "--format", '{{.ID}} {{.Label "agentbox.expires"}}'], timeout=timeout)
     except (SandboxError, subprocess.TimeoutExpired):
         return []
     expired = []
@@ -78,9 +120,10 @@ def sweep_expired(now: float | None = None) -> list[str]:
                 expired.append(cid)
         except ValueError:
             continue  # no or bad label: not ours to judge
-    if expired:
+    left = deadline - time.monotonic()
+    if expired and left > 0.1:
         try:
-            _docker(["rm", "-f", *expired], timeout=SWEEP_SECONDS)
+            _docker(["rm", "-f", *expired], timeout=left)
         except (SandboxError, subprocess.TimeoutExpired):
             pass
     return expired
@@ -156,26 +199,30 @@ class DockerSandbox(Sandbox):
         except ValueError as e:
             raise SandboxError("sandbox returned malformed output") from e
 
-    def stop(self, timeout: float = STOP_SECONDS) -> bool:
-        """Remove the container and confirm it is gone (two attempts, at most
-        `timeout` seconds in all). Also runs after a failed start(): docker
-        may have created the container anyway."""
+    def stop(self, timeout: float = STOP_SECONDS) -> str:
+        """Remove the container and check what happened (two attempts, at most
+        `timeout` seconds in all). Returns REMOVED (docker confirms it is
+        gone), STILL_EXISTS, or UNVERIFIED (docker could not tell us). Also
+        runs after a failed start(): docker may have created it anyway.
+        Either way the container still removes itself at expires_at."""
         self._started = False
         if not self._attempted:
-            return True
+            return REMOVED
         deadline = time.monotonic() + timeout
         left = lambda: max(0.5, deadline - time.monotonic())  # noqa: E731
+        state = UNVERIFIED
         for _ in range(2):
             try:
                 _docker(["rm", "-f", self.name], timeout=left())
             except (SandboxError, subprocess.TimeoutExpired):
                 pass
-            if not container_exists(self.name, timeout=left()):
+            state = container_state(self.name, timeout=left())
+            if state == REMOVED:
                 self._attempted = False
-                return True
+                return REMOVED
             if time.monotonic() >= deadline:
                 break
-        return False  # still there; it will still remove itself at expires_at
+        return state
 
     def describe(self) -> dict:
         return {"backend": "docker", "container": self.name, "image": self.image,

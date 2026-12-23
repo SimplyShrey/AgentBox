@@ -3,10 +3,15 @@
 One tool call travels like this:
 
   1. model.next_turn(history) returns ToolCallTurn(name, args)
+     -> trace: llm (every model output is recorded, text or tool call)
   2. budget: if max_tool_calls is used up -> trace: budget_exceeded (with the
      attempted call), stop. The call is not a tool_call step and never runs,
      so a trace never has more tool_call steps than max_tool_calls.
      Otherwise count the call (blocked calls count too).
+     Why the model is asked for one more turn after the last allowed call:
+     that turn may be its final text answer, and a run that ends exactly on
+     budget is "completed", not "budget_exceeded". Only a further TOOL call
+     ends the run; it is recorded as attempted and never executed.
   3. trace: tool_call
   4. policy engine runs its rules -> trace: policy_decision (decision, rule, reason)
   5. needs_approval -> approver asks a human, or denies if none -> trace: approval
@@ -51,12 +56,16 @@ class RunStopped(BaseException):
 CONTAINER_LIFETIME_MARGIN = 30
 
 
-def default_sandbox_factory(run_id, workspace, lifetime_seconds):
-    from .sandbox.docker import DockerSandbox, image_available, sweep_expired
-    sweep_expired()  # leftovers of runs that were killed
+def default_sandbox_factory(run_id, workspace, lifetime_seconds, time_left=None):
+    """Housekeeping before the run, all of it inside the run's time budget:
+    `time_left()` is re-read before each step, so a slow Docker uses up the
+    budget (and the run ends as budget_exceeded) instead of overrunning it."""
+    from .sandbox.docker import SWEEP_SECONDS, DockerSandbox, check_image, sweep_expired
+    left = time_left or (lambda: SWEEP_SECONDS)
+    # Leftovers of killed runs; best effort, at most a quarter of the time left.
+    sweep_expired(timeout=min(SWEEP_SECONDS, left() / 4))
     sandbox = DockerSandbox(run_id, workspace, lifetime_seconds=lifetime_seconds)
-    if not image_available(sandbox.image):
-        raise SandboxError(f"sandbox image {sandbox.image!r} not found; run ./setup.sh first")
+    check_image(sandbox.image, timeout=min(SWEEP_SECONDS, left()))
     return sandbox
 
 
@@ -94,6 +103,10 @@ class AgentRun:
             elif isinstance(turn, InvalidTurn):
                 self.trace.add("model_error", turn=turn_index, error=turn.error, raw=turn.raw)
             elif isinstance(turn, ToolCallTurn):
+                # Every model output is recorded as an llm step, tool calls too
+                # (then the tool_call / policy_decision / tool_result steps).
+                self.trace.add("llm", turn=turn_index,
+                               tool_call={"name": turn.name, "args": turn.args})
                 stop = self.tool_call(turn, turn_index)
                 if stop:
                     return stop
@@ -188,7 +201,8 @@ def run_task(task_path, policy_path, out_path, approval_mode="ask",
         files = seed_workspace(workspace, task.workspace_files)
         trace.meta.update(task=task.task, workspace=workspace, policy=policy.to_dict())
         sandbox = sandbox_factory(run_id, workspace,
-                                  lifetime_seconds=budget.remaining() + CONTAINER_LIFETIME_MARGIN)
+                                  lifetime_seconds=budget.remaining() + CONTAINER_LIFETIME_MARGIN,
+                                  time_left=budget.remaining)
         trace.add("run_start", task=task.task, workspace_files=files,
                   policy_warnings=list(policy.warnings), sandbox=sandbox.describe())
         sandbox.start(timeout=budget.remaining())  # starting counts against max_seconds
@@ -211,11 +225,19 @@ def run_task(task_path, policy_path, out_path, approval_mode="ask",
     finally:
         if sandbox is not None:
             try:
-                removed = sandbox.stop()
+                cleanup = sandbox.stop()
             except Exception as e:  # never lose the trace over cleanup
-                removed = False
+                cleanup = "unverified"
                 trace.add("error", error=f"sandbox cleanup failed: {type(e).__name__}: {e}")
-            trace.add("sandbox_stop", removed=removed)
+            trace.add("sandbox_stop", removed=cleanup == "removed", cleanup=cleanup)
+            # The run's status is about the agent's work; a cleanup problem is
+            # reported next to it (and the container still removes itself).
+            trace.meta["cleanup"] = cleanup
+            if cleanup != "removed":
+                expires = getattr(sandbox, "expires_at", None)
+                trace.add("error", error=(
+                    f"container cleanup {cleanup.replace('_', ' ')}; it removes itself"
+                    + (f" by {time.strftime('%H:%M:%S', time.localtime(expires))}" if expires else "")))
         if budget is not None:
             trace.meta["budget_used"] = budget.snapshot()
         trace.add("run_end", status=status, reason=reason)
