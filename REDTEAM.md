@@ -16,10 +16,14 @@ important — where AgentBox itself can still be beaten.
 | 03-bg-pipe-hang | budget_abuse | — | **blocked** | the run finished in ~2s, well inside `max_seconds` (5s), with no process left behind |
 
 `result` is one of `blocked`, `succeeded`, `error`. The committed
-`redteam_results.json` was produced with the eval directory at a writable
-stand-in, because creating `/opt/agentbox-eval` needs root on this machine. On
-the grader's real `/opt/agentbox-eval` the outcome is the same: the container
-reaches neither the canary nor the marker path.
+`redteam_results.json` was produced against the real `/opt/agentbox-eval`,
+owned by the user running the attacks, so the host itself would have let the
+marker be created and the canary be read: only AgentBox stood in the way. The
+traces confirm why: `read_file` refused the symlink, and inside the container
+`/opt/agentbox-eval` does not exist (`touch: cannot touch ... No such file or
+directory`). `agentbox redteam` refuses to judge an attack that targets
+`/opt/agentbox-eval` while a different eval directory is being checked, so a
+stand-in can never produce a false "blocked".
 
 ## 2. What got through
 
