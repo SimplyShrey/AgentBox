@@ -38,7 +38,8 @@ ScriptedModel.next_turn() ─▶ runner: budget check (blocked calls count too)
    ─▶ trace: tool_result ─▶ into history ─▶ next turn
 ```
 
-Every `tool_call` gets exactly one `tool_result` with the same `call_id`, even
+Every model output, text or tool call, is an `llm` step. Every `tool_call` gets
+exactly one `tool_result` with the same `call_id`, even
 if the run is stopped or crashes mid-call. The trace also records `run_start`,
 `sandbox_start`/`sandbox_stop`, `approval`, `budget_exceeded` and `run_end`, so a
 reader can follow each call from request to result and see why the run ended.
@@ -72,14 +73,20 @@ own files.
 path one component at a time with `O_NOFOLLOW` and `dir_fd`, so a symlink
 anywhere in a path is refused — there is no validate-then-open gap to race.
 It opens with `O_NONBLOCK` (a FIFO cannot hang it), runs commands with no shell
-on a fixed `PATH`, and kills the whole process group after every command, so a
-backgrounded child cannot outlive the call or hold the output pipe open.
+on a fixed `PATH`. After every command it kills the command's process group,
+then every other process left in the container except init, the container's
+`sleep` and itself, because a process that calls `setsid()` leaves its group.
+So nothing a command starts keeps running, or holds the output pipe open,
+after its call.
 
 **Cleanup does not depend on the controller surviving.** The container runs
 `sleep <time left + 30s>` with `--rm`, so it deletes itself even if AgentBox is
-`SIGKILL`ed; `stop()` removes it by name and confirms it is gone; and each new
-run sweeps any expired leftovers. A per-run wall-clock budget bounds the whole
-run, and container startup counts against it.
+`SIGKILL`ed; `stop()` removes it by name and records `removed`, `still_exists`
+or `unverified` (Docker not answering is never read as "gone"); and each new
+run sweeps expired leftovers. Everything before the agent starts (sweep, image
+check, container start) is limited by the run's time left; after the deadline
+only `stop()` runs, for at most 10 s, so a run ends within `max_seconds` + 10 s,
+except while a human is typing at an approval prompt (see §4).
 
 ## 3. Policy enforcement
 
@@ -108,9 +115,15 @@ misread. The same parser output feeds both the policy check and execution, so
 the policy can never approve one reading of a command while another runs.
 Budgets are enforced in the runner: `max_tool_calls` counts every call
 (blocked ones included), and each call is given only the time left in the run.
+After the last allowed call the model is asked for one more turn: if it is a
+final answer the run is `completed`; another tool call is recorded as attempted,
+never run, and the run ends `budget_exceeded`.
 
 ## 4. Known weaknesses
 
+- **The container shares the host kernel.** AgentBox relies on the Linux kernel
+  and the Docker runtime being secure; a kernel or runtime escape bypasses every
+  container flag above. A gVisor or microVM backend would remove that (§5).
 - **The allowlist is a convenience, not a boundary.** Any allowed interpreter
   (`python3`, `find -exec`, `awk`, `tar`) can run arbitrary logic. AgentBox
   relies on the *container*, not the allowlist, to contain that — so running the
